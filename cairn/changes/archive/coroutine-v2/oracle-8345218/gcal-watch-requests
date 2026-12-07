@@ -1,0 +1,3 @@
+"www.googleapis.com" "GET" "/calendar/v3/calendars/primary/events?maxResults=1"
+"www.googleapis.com" "GET" "/calendar/v3/calendars/primary/events?maxResults=2500"
+"www.googleapis.com" "GET" "/calendar/v3/calendars/primary/events?maxResults=2500&syncToken=S1"

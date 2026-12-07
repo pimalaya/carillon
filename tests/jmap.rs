@@ -29,7 +29,7 @@ use std::env;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use io_jmap::{
-    client::{JmapClientStd, JmapClientStdConnectOptions},
+    client::{JmapClient, JmapClientStd, JmapClientStdConnectOptions},
     rfc8620::request::JmapRequest,
 };
 use pimalaya_stream::proxy::Proxy;
@@ -106,7 +106,7 @@ impl Jmap {
             method_calls: vec![(method.to_string(), args, String::from("0"))],
             created_ids: None,
         };
-        let response = self.client.send_raw(request).expect("send the call");
+        let response = self.client.raw(request).expect("send the call");
         let (name, response, _) = response.method_responses.into_iter().next().unwrap();
         assert_eq!(method, name, "{method} failed: {response}");
 

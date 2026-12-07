@@ -1,0 +1,731 @@
+{
+  "$defs": {
+    "CollectionOutput": {
+      "description": "A collection as an event names it: what its backend calls it, and\nwhich one it is.",
+      "properties": {
+        "name": {
+          "description": "The word the backend names its collection with (`mailbox`,\n`calendar`, `addressbook`).",
+          "type": "string"
+        },
+        "value": {
+          "description": "The collection, as the account configured it.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+"value"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "The stable codes, each serialised in kebab-case.",
+      "oneOf": [
+        {
+          "const": "permission-denied",
+          "description": "The server refused the account: an HTTP 403 that is no rate limit\nand, on DAV, names no precondition but `need-privileges` (RFC 3744\n§7.1.1), or an IMAP `NOPERM` (RFC 5530 §3).",
+          "type": "string"
+        },
+        {
+          "const": "quota-exceeded",
+          "description": "The account is over its quota: an HTTP 507, a DAV\n`quota-not-exceeded` (RFC 4331 §6), Graph's `ErrorQuotaExceeded`, or\nan IMAP `OVERQUOTA` (RFC 5530 §3).",
+          "type": "string"
+        },
+        {
+          "const": "rate-limited",
+          "description": "The server throttled the request: an HTTP 429, or a Google 403\nnaming a rate limit or a quota. carillon sends no request twice.",
+          "type": "string"
+        },
+        {
+          "const": "mailbox-not-found",
+          "description": "The mailbox a backend watches does not exist: nothing was watched.",
+          "type": "string"
+        },
+        {
+          "const": "calendar-not-found",
+          "description": "The calendar a backend watches does not exist: nothing was watched.",
+          "type": "string"
+        },
+        {
+          "const": "addressbook-not-found",
+          "description": "The addressbook a backend watches does not exist: nothing was\nwatched.",
+          "type": "string"
+        },
+        {
+          "const": "store-version",
+          "description": "The pimdir store is of a version carillon does not read: an\nearlier one is synced until nothing is pending, then moved aside\nfor a new one; a later one asks to upgrade carillon.",
+          "type": "string"
+        },
+        {
+          "const": "store-uncreated",
+          "description": "The pimdir root holds no store yet: its sync engine creates it.",
+          "type": "string"
+        },
+        {
+          "const": "store-foreign",
+          "description": "The pimdir root holds a database another program wrote.",
+          "type": "string"
+        },
+        {
+          "const": "store-corrupt",
+          "description": "The pimdir store's version records disagree.",
+          "type": "string"
+        },
+        {
+          "const": "store-not-current",
+          "description": "The pimdir store holds no schema yet.",
+          "type": "string"
+        },
+        {
+          "const": "store-hash-algo",
+          "description": "The pimdir store names its bodies by a hash carillon does not know.",
+          "type": "string"
+        },
+        {
+          "const": "store-exposed",
+          "description": "Another user can reach the pimdir store, or a link stands where its\nfiles belong.",
+          "type": "string"
+        },
+        {
+          "const": "sync-version",
+          "description": "Another sync engine version wrote the pimdir store's sync state.",
+          "type": "string"
+        },
+        {
+          "const": "store-busy",
+          "description": "Another writer holds the pimdir store's write lock. Retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-owned",
+          "description": "A sync owns the pimdir store: retry once it ends.",
+          "type": "string"
+        },
+        {
+          "const": "store-staging",
+          "description": "A producer is staging a body in the pimdir store: retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-in-flight",
+          "description": "A pimdir store verb is between two of its chunks: retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-reset",
+          "description": "The pimdir store is not the one that answered a queue row's\nhandle, a copy restored since.",
+          "type": "string"
+        },
+        {
+          "const": "source-empty",
+          "description": "The pimdir store was bound to an empty source id, which no row may\nhold.",
+          "type": "string"
+        },
+        {
+          "const": "lock-replaced",
+          "description": "The lock file of the pimdir store was removed or replaced under a\nwrite. Retry.",
+          "type": "string"
+        },
+        {
+          "const": "item-duplicate",
+          "description": "The pimdir collection already holds the item, or has its creation\nqueued.",
+          "type": "string"
+        },
+        {
+          "const": "flag-invalid",
+          "description": "The pimdir store cannot hold the flag.",
+          "type": "string"
+        },
+        {
+          "const": "action-malformed",
+          "description": "The pimdir action's payload is malformed.",
+          "type": "string"
+        },
+        {
+          "const": "conflict-unread",
+          "description": "The pimdir conflict holds a body nobody has read.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported",
+          "description": "A source of the pimdir store does not support the write.",
+          "type": "string"
+        },
+        {
+          "const": "no-performer",
+          "description": "No source of the pimdir store can perform the intent.",
+          "type": "string"
+        },
+        {
+          "const": "ambiguous-performer",
+          "description": "Several sources of the pimdir store can perform the intent and\nnone is chosen.",
+          "type": "string"
+        },
+        {
+          "const": "index-missing",
+          "description": "The pimdir store has no search index yet: its sync engine builds\nit.",
+          "type": "string"
+        },
+        {
+          "const": "index-outdated",
+          "description": "The pimdir search index was built by another version: its sync\nengine rebuilds it.",
+          "type": "string"
+        },
+        {
+          "const": "index-version",
+          "description": "The pimdir search index is of another version or shape.",
+          "type": "string"
+        },
+        {
+          "const": "index-zone-unknown",
+          "description": "The zone the pimdir search index reads floating times in is not\nan IANA zone.",
+          "type": "string"
+        },
+        {
+          "const": "index-fts5-missing",
+          "description": "The SQLite linked lacks what the pimdir search index needs (FTS5,\n3.43 or later).",
+          "type": "string"
+        },
+        {
+          "const": "query-refused",
+          "description": "The pimdir search query is malformed or names an unknown field or\nvalue.",
+          "type": "string"
+        },
+        {
+          "const": "query-unanswerable",
+          "description": "The pimdir search index could not answer an accepted query.",
+          "type": "string"
+        },
+        {
+          "const": "tag-refused",
+          "description": "The pimdir tag names no flag, or adds and removes one flag.",
+          "type": "string"
+        },
+        {
+          "const": "property-invalid",
+          "description": "A pimdir item property is malformed or refused.",
+          "type": "string"
+        },
+        {
+          "const": "account-missing",
+          "description": "No account carries the name `-a` gave.",
+          "type": "string"
+        },
+        {
+          "const": "account-default-missing",
+          "description": "No account is marked default, and `-a` named none.",
+          "type": "string"
+        },
+        {
+          "const": "account-default-several",
+          "description": "Several accounts are marked default, and `-a` named none.",
+          "type": "string"
+        },
+        {
+          "const": "capability-missing",
+          "description": "`-b` named a backend the account has no block for.",
+          "type": "string"
+        },
+        {
+          "const": "backend-not-built",
+          "description": "The account declares a backend this build leaves out, which a\ncommand reached: a build with its cargo feature serves it.",
+          "type": "string"
+        }
+      ]
+    },
+    "HookReaction": {
+      "description": "Which of its two reactions a hook failed to run.",
+      "oneOf": [
+        {
+          "const": "notify",
+          "description": "The desktop notification.",
+          "type": "string"
+        },
+        {
+          "const": "command",
+          "description": "The command.",
+          "type": "string"
+        }
+      ]
+    },
+    "WatchDomain": {
+      "description": "What a change is about, which is the noun its hook is named after.\n\nA backend fills it from what it holds: mail is always a message, a\nCardDAV member or a JMAP `ContactCard` a card, a CalDAV member an event\nor a task, and a JMAP `CalendarEvent` an event.",
+      "oneOf": [
+        {
+          "const": "message",
+          "description": "A mail message, whichever of IMAP, JMAP and Maildir carries it.",
+          "type": "string"
+        },
+        {
+          "const": "card",
+          "description": "A contact in an addressbook, over CardDAV or JMAP.",
+          "type": "string"
+        },
+        {
+          "const": "event",
+          "description": "A calendar event, a CalDAV VEVENT or a JMAP `CalendarEvent`.",
+          "type": "string"
+        },
+        {
+          "const": "task",
+          "description": "A VTODO in a CalDAV calendar.",
+          "type": "string"
+        }
+      ]
+    },
+    "WatchEvent": {
+      "description": "A change in a watched collection, keyed by the backend's own id, as\na hook receives it and a watch prints it, tagged by `kind`.",
+      "oneOf": [
+        {
+          "description": "An item appeared in the collection.",
+          "properties": {
+            "domain": {
+              "$ref": "#/$defs/WatchDomain",
+              "description": "What the item is, which names the hook that fires."
+            },
+            "id": {
+              "description": "The backend's id: an IMAP UID, a JMAP object id, a Maildir\nfile name, a WebDAV href.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "item-added",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "domain",
+"id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An item left the collection, deleted or moved away.",
+          "properties": {
+            "domain": {
+              "$ref": "#/$defs/WatchDomain",
+              "description": "What the item was, remembered from when it was still there."
+            },
+            "id": {
+              "description": "The backend's id for the item.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "item-removed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "domain",
+"id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An item's content changed where it stands.\n\nOnly a backend holding mutable items reports this: a message is\nimmutable, so no mail backend does but Microsoft Graph, whose\ndrafts are edited in place, while a card or an event is edited in\nplace, its WebDAV etag, JMAP state or Graph `changeKey` moving.",
+          "properties": {
+            "domain": {
+              "$ref": "#/$defs/WatchDomain",
+              "description": "What the item is."
+            },
+            "id": {
+              "description": "The backend's id for the item.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "item-changed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "domain",
+"id"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One flag was set on an item.\n\nA delta setting several flags reports one event each, so that a\nhook always knows which flag it fired for. Only a backend that\nhas flags reports this, which WebDAV does not.",
+          "properties": {
+            "domain": {
+              "$ref": "#/$defs/WatchDomain",
+              "description": "What the item is, which for a flag is always a message."
+            },
+            "flag": {
+              "description": "The flag that appeared, under its shared name.",
+              "type": "string"
+            },
+            "id": {
+              "description": "The backend's id for the item.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "flag-added",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "domain",
+            "id",
+"flag"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "One flag was cleared on an item.",
+          "properties": {
+            "domain": {
+              "$ref": "#/$defs/WatchDomain",
+              "description": "What the item is."
+            },
+            "flag": {
+              "description": "The flag that disappeared, under its shared name.",
+              "type": "string"
+            },
+            "id": {
+              "description": "The backend's id for the item.",
+              "type": "string"
+            },
+            "kind": {
+              "const": "flag-removed",
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "domain",
+            "id",
+"flag"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "WatchMethod": {
+      "description": "How a session learns about changes.",
+      "oneOf": [
+        {
+          "const": "idle",
+          "description": "IMAP IDLE.",
+          "type": "string"
+        },
+        {
+          "const": "poll",
+          "description": "A poll every interval.",
+          "type": "string"
+        },
+        {
+          "const": "push",
+          "description": "A JMAP event stream.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/carillon/v1/carillon-watch.events.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "One thing a watch observed, tagged by `event`.\n\nIts text is one line whatever its strings hold: what a server or a\nstore sent (an id, a flag, a summary, an error) and what the\nconfiguration names (an account, a collection) pass through\npimalaya-cli's `sanitize::text`, as the family's text listings do.",
+  "oneOf": [
+    {
+      "description": "A session of an account is established and about to wait for\nchanges: connected, authenticated and its collections read.",
+      "properties": {
+        "account": {
+          "description": "The account.",
+          "type": "string"
+        },
+        "backend": {
+          "description": "The backend the session runs over, as configured.",
+          "type": "string"
+        },
+        "collections": {
+          "description": "The collections it watches.",
+          "items": {
+            "$ref": "#/$defs/CollectionOutput"
+          },
+          "type": "array"
+        },
+        "event": {
+          "const": "session-opened",
+          "type": "string"
+        },
+        "method": {
+          "$ref": "#/$defs/WatchMethod",
+          "description": "How it learns about changes."
+        }
+      },
+      "required": [
+        "event",
+        "account",
+        "backend",
+        "method",
+"collections"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A session of an account ended or could not open; it is reopened\nafter a backoff.",
+      "properties": {
+        "account": {
+          "description": "The account.",
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The stable code of the failure, `null` when it carries none."
+        },
+        "error": {
+          "description": "The outermost error message.",
+          "type": "string"
+        },
+        "event": {
+          "const": "session-lost",
+          "type": "string"
+        },
+        "sources": {
+          "description": "The messages of the causes, outermost first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "event",
+        "account",
+        "code",
+        "error",
+"sources"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A change in a watched collection, as its hook receives it.",
+      "properties": {
+        "account": {
+          "description": "The account.",
+          "type": "string"
+        },
+        "change": {
+          "$ref": "#/$defs/WatchEvent",
+          "description": "The change."
+        },
+        "collection": {
+          "$ref": "#/$defs/CollectionOutput",
+          "description": "The collection the change is in."
+        },
+        "event": {
+          "const": "changed",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "account",
+        "collection",
+"change"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A reaction of a hook failed; the watch goes on.",
+      "properties": {
+        "account": {
+          "description": "The account.",
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The stable code of the failure, `null` when it carries none."
+        },
+        "error": {
+          "description": "The outermost error message.",
+          "type": "string"
+        },
+        "event": {
+          "const": "hook-failed",
+          "type": "string"
+        },
+        "hook": {
+          "description": "The hook, as its table is named (`on-message-add`,\n`on-alarm-trigger`).",
+          "type": "string"
+        },
+        "id": {
+          "description": "The backend's id of the item it fired for.",
+          "type": "string"
+        },
+        "reaction": {
+          "$ref": "#/$defs/HookReaction",
+          "description": "The reaction that failed."
+        },
+        "sources": {
+          "description": "The messages of the causes, outermost first.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "event",
+        "account",
+        "hook",
+        "id",
+        "reaction",
+        "code",
+        "error",
+"sources"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "An alarm of a watched calendar reached its trigger, and its hook\nfired.",
+      "properties": {
+        "account": {
+          "description": "The account.",
+          "type": "string"
+        },
+        "action": {
+          "description": "`display` or `audio`.",
+          "type": "string"
+        },
+        "collection": {
+          "$ref": "#/$defs/CollectionOutput",
+          "description": "The calendar holding the alarm."
+        },
+        "event": {
+          "const": "alarm-fired",
+          "type": "string"
+        },
+        "id": {
+          "description": "The backend's id of the item holding the alarm.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`event` or `task`.",
+          "type": "string"
+        },
+        "summary": {
+          "description": "The `SUMMARY` of the component, `null` when it has none.",
+          "type": [
+            "string",
+"null"
+          ]
+        },
+        "trigger": {
+          "description": "When it fired, RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "uid": {
+          "description": "The `UID` of the event or task.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "event",
+        "account",
+        "collection",
+        "id",
+        "uid",
+        "kind",
+        "summary",
+        "action",
+"trigger"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "A birthday or an anniversary of a card of a watched addressbook\nreached its time, and its hook fired.",
+      "properties": {
+        "account": {
+          "description": "The account.",
+          "type": "string"
+        },
+        "age": {
+          "description": "The years the date completes, `null` with no year.",
+          "format": "int16",
+          "maximum": 32767,
+          "minimum": -32768,
+          "type": [
+            "integer",
+"null"
+          ]
+        },
+        "collection": {
+          "$ref": "#/$defs/CollectionOutput",
+          "description": "The addressbook holding the card."
+        },
+        "date": {
+          "description": "The date as the card states it, `1990-11-27`, or `--11-27` with\nno year.",
+          "type": "string"
+        },
+        "event": {
+          "const": "birthday-fired",
+          "type": "string"
+        },
+        "fired": {
+          "description": "When it was due to fire, RFC 3339 in UTC.",
+          "type": "string"
+        },
+        "id": {
+          "description": "The backend's id of the card.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`birthday` or `anniversary`.",
+          "type": "string"
+        },
+        "late": {
+          "description": "How many days late it fired, 0 on its own day.",
+          "format": "int32",
+          "type": "integer"
+        },
+        "name": {
+          "description": "The `FN` of the card, `null` when it has none.",
+          "type": [
+            "string",
+"null"
+          ]
+        },
+        "uid": {
+          "description": "The `UID` of the card, `null` when it has none.",
+          "type": [
+            "string",
+"null"
+          ]
+        }
+      },
+      "required": [
+        "event",
+        "account",
+        "collection",
+        "id",
+        "uid",
+        "kind",
+        "name",
+        "date",
+        "age",
+        "late",
+"fired"
+      ],
+      "type": "object"
+    }
+  ],
+  "title": "WatchStreamEvent"
+}
+exit: Some(0)

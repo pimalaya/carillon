@@ -17,6 +17,7 @@ use io_sasl::{
 };
 use log::warn;
 use pimalaya_config::secret::{Secret, SecretResolver};
+use rand::{RngExt, distr::Alphanumeric, rng};
 use serde::Deserialize;
 
 use crate::{
@@ -235,17 +236,23 @@ impl SaslConfig {
                 username: c.username,
                 token: resolver.resolve(c.token)?,
             }),
-            // NOTE: an empty nonce means "draw one for me": the client
-            // fills it before the exchange, an I/O-free coroutine having
-            // no way to generate randomness.
             SaslConfig::ScramSha256(c) => Sasl::ScramSha256(SaslScramCreds {
                 username: c.username,
                 password: resolver.resolve(c.password)?,
-                nonce: Vec::new(),
+                nonce: client_nonce(),
                 channel_binding: SaslGs2ChannelBinding::Unsupported,
             }),
         })
     }
+}
+
+/// A SCRAM-SHA-256 client nonce: 24 alphanumeric octets, printable ASCII
+/// without a comma as RFC 5802 asks, drawn again at each session.
+///
+/// The coroutines take the nonce as an input and draw none, so carillon
+/// does.
+fn client_nonce() -> Vec<u8> {
+    rng().sample_iter(Alphanumeric).take(24).collect()
 }
 
 impl ImapConfig {

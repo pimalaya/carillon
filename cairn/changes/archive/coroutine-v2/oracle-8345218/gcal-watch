@@ -1,0 +1,4 @@
+{"account":"a","backend":"gcal","collections":[{"name":"calendar","value":"primary"}],"event":"session-opened","method":"poll"}
+{"account":"a","change":{"domain":"event","id":"E2","kind":"item-added"},"collection":{"name":"calendar","value":"primary"},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)

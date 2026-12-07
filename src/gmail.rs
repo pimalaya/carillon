@@ -15,6 +15,7 @@
 //! outlives a lost session, the next one reading what moved meanwhile.
 
 use std::{
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,13 +25,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use io_gmail::v1::{
-    client::{GmailClientStd, GmailClientStdConnectOptions, GmailClientStdError},
+    client::{GmailClient, GmailClientError},
     history_poll::GMAIL_HISTORY_POLL_MAX_PAGES,
     rest::{
-        history::{
-            GmailHistory,
-            list::{GmailHistoryList, GmailHistoryListParams},
-        },
+        history::{GmailHistory, list::GmailHistoryListParams},
         messages::{GmailMessage, GmailMessageFormat},
     },
     send::GmailSendError,
@@ -38,12 +36,14 @@ use io_gmail::v1::{
 use log::{debug, trace, warn};
 use mime::{codec::rfc2047, tree::field::address::parse_addresses};
 use pimalaya_config::secret::SecretResolver;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
     config::{gmail::GmailConfig, proxy::ProxyConfig},
     error::{self, ErrorCode, GoogleAnswer, google_code},
     event::{ItemSummary, WatchDomain, WatchEvent},
+    http::HttpHost,
+    net::SILENCE,
     poll,
 };
 
@@ -56,30 +56,85 @@ const UNREAD: &str = "UNREAD";
 /// The system label that is the shared `Flagged`.
 const STARRED: &str = "STARRED";
 
-/// Opens a connection to the Gmail API, resolving the token through
-/// `resolver`.
-pub fn open(config: &GmailConfig, resolver: &mut SecretResolver) -> Result<GmailClientStd> {
+/// Carillon's HTTP host serving Gmail.
+pub type GmailHost = HttpHost<GmailContext>;
+
+/// What io-gmail's client trait reads off the host.
+pub struct GmailContext {
+    /// The `Authorization` header value every request carries.
+    http_auth: SecretString,
+    /// The mailbox owner: `me` or an address.
+    user_id: String,
+}
+
+impl GmailClient for GmailHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GmailClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+
+    fn user_id(&self) -> &str {
+        &self.context.user_id
+    }
+}
+
+/// Opens a host for the Gmail API, resolving the token through
+/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
+/// most. Nothing is sent yet.
+pub fn open(
+    config: &GmailConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<GmailHost> {
     let alpn = config
         .alpn
         .clone()
         .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let opts = GmailClientStdConnectOptions {
-        tls: config.tls.clone().into_tls(alpn),
-        proxy: ProxyConfig::resolve(config.proxy.clone(), resolver)?,
+    let tls = config.tls.clone().into_tls(alpn.clone());
+    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
+    let token = resolver.resolve(config.auth.token.clone())?;
+    let context = GmailContext {
+        http_auth: format!("Bearer {}", token.expose_secret()).into(),
         user_id: config.user_id.clone().unwrap_or_else(|| String::from("me")),
     };
-    let token = resolver.resolve(config.auth.token.clone())?;
 
     debug!("opening gmail connection");
 
-    Ok(GmailClientStd::connect(token.expose_secret(), opts)?)
+    let shutdown = shutdown.clone();
+    Ok(HttpHost::new(
+        tls,
+        proxy,
+        alpn,
+        shutdown,
+        Some(SILENCE),
+        context,
+    ))
+}
+
+/// `err`, the server's silence named above it when the host read timed
+/// out on it.
+fn silenced(host: &GmailHost, err: anyhow::Error) -> anyhow::Error {
+    match host.silent() {
+        Some(silent) => err.context(silent),
+        None => err,
+    }
 }
 
 /// Opens the connection and resolves the label, which proves the
 /// transport, the token and that the label exists.
 pub fn probe(config: &GmailConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let mut client = open(config, resolver)?;
-    resolve_label(&mut client, &config.mailbox)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut client = open(config, resolver, &shutdown)?;
+    let resolved = resolve_label(&mut client, &config.mailbox);
+    resolved.map_err(|err| silenced(&client, err))?;
 
     Ok(())
 }
@@ -102,8 +157,9 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new())?;
-    let mut watched = Watched::arm(&mut client, &config.mailbox, cursor.as_deref())?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let armed = Watched::arm(&mut client, &config.mailbox, cursor.as_deref());
+    let mut watched = armed.map_err(|err| silenced(&client, err))?;
     let mut wait = cursor.is_none();
 
     *cursor = Some(watched.history.clone());
@@ -119,8 +175,11 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new()),
-            |client| watched.round(client, resolve, &mut on_event),
+            || open(config, &mut SecretResolver::new(), shutdown),
+            |client| {
+                let round = watched.round(client, resolve, &mut on_event);
+                round.map_err(|err| silenced(client, err))
+            },
         )?;
 
         *cursor = Some(watched.history.clone());
@@ -140,7 +199,7 @@ struct Watched {
 impl Watched {
     /// Resolves the label and takes the cursor changes are read from:
     /// `cursor` when a previous watch left one, the current one otherwise.
-    fn arm(client: &mut GmailClientStd, name: &str, cursor: Option<&str>) -> Result<Self> {
+    fn arm(client: &mut GmailHost, name: &str, cursor: Option<&str>) -> Result<Self> {
         let label = resolve_label(client, name)?;
         let history = match cursor {
             Some(cursor) => String::from(cursor),
@@ -159,7 +218,7 @@ impl Watched {
     /// was, and can simply be run again.
     fn round(
         &mut self,
-        client: &mut GmailClientStd,
+        client: &mut GmailHost,
         resolve: bool,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
     ) -> Result<()> {
@@ -195,7 +254,7 @@ impl Watched {
     /// Reads every history page since the cursor, with the cursor the
     /// next round reads from, or nothing when the cursor cannot be read
     /// from: expired, or listing without an end.
-    fn history(&self, client: &mut GmailClientStd) -> Result<Option<(Vec<GmailHistory>, String)>> {
+    fn history(&self, client: &mut GmailHost) -> Result<Option<(Vec<GmailHistory>, String)>> {
         let mut records = Vec::new();
         let mut page_token: Option<String> = None;
 
@@ -206,11 +265,10 @@ impl Watched {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let list = GmailHistoryList::new(&client.auth, &client.user_id, &params)?;
-            let page = match client.run(list) {
-                Ok(out) => out.response,
+            let page = match client.history_list(&params) {
+                Ok(page) => page,
                 // NOTE: a cursor older than Gmail keeps (about a week).
-                Err(GmailClientStdError::Send(err)) if err.is_history_expired() => {
+                Err(GmailClientError::Send(err)) if err.is_history_expired() => {
                     warn!("gmail history expired, resuming from now");
                     return Ok(None);
                 }
@@ -301,9 +359,9 @@ impl Watched {
 
 /// Reads an arrival's envelope from its headers, or nothing when the
 /// message is already gone.
-fn summary(client: &mut GmailClientStd, id: &str) -> Option<ItemSummary> {
+fn summary(client: &mut GmailHost, id: &str) -> Option<ItemSummary> {
     match client.message_get(id, GmailMessageFormat::Metadata, ENVELOPE_HEADERS) {
-        Ok(out) => Some(summarize(&out.response)),
+        Ok(message) => Some(summarize(&message)),
         Err(err) => {
             warn!("cannot read the envelope of gmail message `{id}`: {err}");
             None
@@ -348,11 +406,8 @@ fn party(value: &str) -> (Option<String>, Option<String>) {
 }
 
 /// Resolves a label by name, case-insensitively, or by id.
-fn resolve_label(client: &mut GmailClientStd, name: &str) -> Result<String> {
-    let listed = client
-        .labels_list()
-        .context("cannot list gmail labels")?
-        .response;
+fn resolve_label(client: &mut GmailHost, name: &str) -> Result<String> {
+    let listed = client.label_list().context("cannot list gmail labels")?;
 
     listed
         .labels
@@ -366,11 +421,10 @@ fn resolve_label(client: &mut GmailClientStd, name: &str) -> Result<String> {
 }
 
 /// The history cursor as it stands now.
-fn current_history(client: &mut GmailClientStd) -> Result<String> {
+fn current_history(client: &mut GmailHost) -> Result<String> {
     client
         .profile_get()
         .context("cannot read the gmail profile")?
-        .response
         .history_id
         .filter(|id| !id.is_empty())
         .ok_or_else(|| anyhow!("Gmail returned no history cursor"))
@@ -378,8 +432,8 @@ fn current_history(client: &mut GmailClientStd) -> Result<String> {
 
 /// The code of a Gmail refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GmailClientStdError::Send(GmailSendError::Api(err)) =
-        cause.downcast_ref::<GmailClientStdError>()?
+    let GmailClientError::Send(GmailSendError::Api(err)) =
+        cause.downcast_ref::<GmailClientError>()?
     else {
         return None;
     };
@@ -395,27 +449,40 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use io_gmail::v1::rest::history::{GmailHistoryLabel, GmailHistoryMessage};
 
     use crate::{
         gmail::*,
-        scripted::{OK, Scripted},
+        http_script::{OK, answering},
     };
 
-    fn client(bodies: &[&'static str]) -> GmailClientStd {
+    /// The requests a scripted host was written, one string each.
+    type Requests = Arc<Mutex<Vec<String>>>;
+
+    fn client(bodies: &[&'static str]) -> (GmailHost, Requests) {
         let answers: Vec<_> = bodies.iter().map(|body| (OK, *body)).collect();
-        answering(&answers)
+        scripted(&answers)
     }
 
-    fn answering(answers: &[(&'static str, &'static str)]) -> GmailClientStd {
-        let stream = Scripted::answering(answers);
+    fn scripted(answers: &[(&'static str, &'static str)]) -> (GmailHost, Requests) {
+        let (script, requests) = answering(answers);
+        let context = GmailContext {
+            http_auth: SecretString::from("Bearer token"),
+            user_id: String::from("me"),
+        };
 
-        GmailClientStd::new(stream, "token", Default::default())
+        (HttpHost::scripted(script, context), requests)
     }
 
-    fn seen(client: &mut GmailClientStd) -> Vec<String> {
-        let stream = client.stream.as_any_mut().downcast_mut::<Scripted>();
-        stream.unwrap().seen.clone()
+    /// The request line of every request written.
+    fn seen(requests: &Requests) -> Vec<String> {
+        let requests = requests.lock().unwrap();
+        let lines = requests
+            .iter()
+            .map(|request| request.lines().next().unwrap_or_default());
+        lines.map(String::from).collect()
     }
 
     fn watched() -> Watched {
@@ -427,7 +494,7 @@ mod tests {
 
     #[test]
     fn a_watch_left_a_cursor_reads_what_moved_since() {
-        let mut client = client(&[
+        let (mut client, requests) = client(&[
             r#"{"labels":[{"id":"Label_7","name":"Work"}]}"#,
             r#"{"history":[{"id":"43","messagesAdded":[{"message":{"id":"A","threadId":"A","labelIds":["Label_7"]}}]}],"historyId":"44"}"#,
         ]);
@@ -447,7 +514,7 @@ mod tests {
         );
         assert_eq!("44", watched.history);
 
-        let seen = seen(&mut client);
+        let seen = seen(&requests);
         assert_eq!(2, seen.len(), "{seen:?}");
         assert!(seen[1].contains("startHistoryId=42"), "{seen:?}");
     }
@@ -456,7 +523,7 @@ mod tests {
     fn a_history_listing_without_an_end_resumes_from_now() {
         let page = r#"{"history":[],"nextPageToken":"P","historyId":"50"}"#;
         let profile = r#"{"emailAddress":"alice@example.org","historyId":"60"}"#;
-        let mut client = client(&[page, page, profile]);
+        let (mut client, requests) = client(&[page, page, profile]);
 
         let mut watched = watched();
         let mut events = Vec::new();
@@ -467,7 +534,7 @@ mod tests {
         assert!(events.is_empty(), "got {events:?}");
         assert_eq!("60", watched.history);
 
-        let seen = seen(&mut client);
+        let seen = seen(&requests);
         assert_eq!(3, seen.len(), "{seen:?}");
         assert!(seen[2].contains("/profile"), "{seen:?}");
     }
@@ -575,7 +642,7 @@ mod tests {
 
     /// The failure a watch meets arming against a single answer.
     fn refused(status: &'static str, body: &'static str) -> anyhow::Error {
-        let mut client = answering(&[(status, body)]);
+        let mut client = scripted(&[(status, body)]).0;
         Watched::arm(&mut client, "work", None).err().unwrap()
     }
 
@@ -620,7 +687,7 @@ mod tests {
     /// not found.
     #[test]
     fn a_label_the_account_lacks_is_mailbox_not_found() {
-        let mut client = client(&[r#"{"labels":[{"id":"Label_7","name":"Work"}]}"#]);
+        let mut client = client(&[r#"{"labels":[{"id":"Label_7","name":"Work"}]}"#]).0;
         let err = resolve_label(&mut client, "Archive").unwrap_err();
 
         let code = crate::error::code(&err);

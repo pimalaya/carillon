@@ -1,0 +1,56 @@
+{
+  "$defs": {
+    "AccountRow": {
+      "description": "One account of the list.",
+      "properties": {
+        "backends": {
+          "description": "The backends it declares a block for that this build serves.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "default": {
+          "description": "Whether a command with no `-a/--account` runs against it.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "The name of the `[accounts.<name>]` block.",
+          "type": "string"
+        },
+        "notBuilt": {
+          "description": "The backends it declares a block for that this build leaves out,\nwhich a command reaching one refuses.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name",
+        "default",
+        "backends",
+"notBuilt"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/carillon/v1/carillon-account-list.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The `account list` output, the accounts the configuration declares.",
+  "properties": {
+    "accounts": {
+      "description": "The accounts, sorted by name.",
+      "items": {
+        "$ref": "#/$defs/AccountRow"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+"accounts"
+  ],
+  "title": "AccountListOutput",
+  "type": "object"
+}
+exit: Some(0)

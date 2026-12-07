@@ -1,0 +1,3 @@
+"people.googleapis.com" "GET" "/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1"
+"people.googleapis.com" "GET" "/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1000&requestSyncToken=true"
+"people.googleapis.com" "GET" "/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1000&requestSyncToken=true&syncToken=P1"

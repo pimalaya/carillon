@@ -12,6 +12,7 @@
 //! the picture.
 
 use std::{
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,23 +22,25 @@ use std::{
 
 use anyhow::{Context, Error, Result, anyhow};
 use io_gpeople::v1::{
-    client::{GpeopleClientStd, GpeopleClientStdConnectOptions, GpeopleClientStdError},
+    client::{GpeopleClient, GpeopleClientError},
     rest::{
-        contact_groups::{GpeopleGroupField, list::GpeopleContactGroupsListParams},
+        contact_groups::{GpeopleGroupField, list::GpeopleContactGroupListParams},
         people::{
-            GpeoplePerson, GpeoplePersonField, connections::list::GpeopleConnectionsListParams,
+            GpeoplePerson, GpeoplePersonField, connections::list::GpeopleConnectionListParams,
         },
     },
     send::GpeopleSendError,
 };
 use log::{debug, trace};
 use pimalaya_config::secret::SecretResolver;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
     config::{gpeople::GpeopleConfig, proxy::ProxyConfig},
     error::{self, ErrorCode, GoogleAnswer, google_code},
     event::{ItemSummary, WatchDomain, WatchEvent},
+    http::HttpHost,
+    net::SILENCE,
     picture::{self, Item, Known},
     poll,
 };
@@ -57,38 +60,91 @@ const GROUP_PREFIX: &str = "contactGroups/";
 /// groups: the one address book a listing of the account gives.
 const EVERY_CONTACT: &str = "contacts";
 
-/// Opens a connection to the People API, resolving the token through
-/// `resolver`.
-pub fn open(config: &GpeopleConfig, resolver: &mut SecretResolver) -> Result<GpeopleClientStd> {
+/// Carillon's HTTP host serving the People API.
+pub type GpeopleHost = HttpHost<GpeopleContext>;
+
+/// What io-gpeople's client trait reads off the host.
+pub struct GpeopleContext {
+    /// The `Authorization` header value every request carries.
+    http_auth: SecretString,
+}
+
+impl GpeopleClient for GpeopleHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GpeopleClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+}
+
+/// Opens a host for the People API, resolving the token through
+/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
+/// most. Nothing is sent yet.
+pub fn open(
+    config: &GpeopleConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<GpeopleHost> {
     let alpn = config
         .alpn
         .clone()
         .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let opts = GpeopleClientStdConnectOptions {
-        tls: config.tls.clone().into_tls(alpn),
-        proxy: ProxyConfig::resolve(config.proxy.clone(), resolver)?,
-    };
+    let tls = config.tls.clone().into_tls(alpn.clone());
+    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
     let token = resolver.resolve(config.auth.token.clone())?;
+    let context = GpeopleContext {
+        http_auth: format!("Bearer {}", token.expose_secret()).into(),
+    };
 
     debug!("opening gpeople connection");
 
-    Ok(GpeopleClientStd::connect(token.expose_secret(), opts)?)
+    let shutdown = shutdown.clone();
+    Ok(HttpHost::new(
+        tls,
+        proxy,
+        alpn,
+        shutdown,
+        Some(SILENCE),
+        context,
+    ))
+}
+
+/// `err`, the server's silence named above it when the host read timed
+/// out on it.
+fn silenced(host: &GpeopleHost, err: Error) -> Error {
+    match host.silent() {
+        Some(silent) => err.context(silent),
+        None => err,
+    }
 }
 
 /// Opens the connection and resolves the group, which proves the
 /// transport, the token and that the group exists.
 pub fn probe(config: &GpeopleConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let mut client = open(config, resolver)?;
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut client = open(config, resolver, &shutdown)?;
+    let read = read_one(&mut client, &config.addressbook);
+    read.map_err(|err| silenced(&client, err))
+}
 
+/// Resolves the group `name` and, for every contact, reads one page.
+fn read_one(client: &mut GpeopleHost, name: &str) -> Result<()> {
     // NOTE: every contact resolves with no request, so a listing page is
     // what proves the token there.
-    if resolve_group(&mut client, &config.addressbook)?.is_none() {
-        let params = GpeopleConnectionsListParams {
+    if resolve_group(client, name)?.is_none() {
+        let params = GpeopleConnectionListParams {
             page_size: Some(1),
             ..Default::default()
         };
         client
-            .connections_list(PERSON_FIELDS, &params)
+            .connection_list(PERSON_FIELDS, &params)
             .context("cannot list google contacts")?;
     }
 
@@ -108,8 +164,9 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new())?;
-    let mut watched = Watched::arm(&mut client, &config.addressbook)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let armed = Watched::arm(&mut client, &config.addressbook);
+    let mut watched = armed.map_err(|err| silenced(&client, err))?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -120,8 +177,11 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new()),
-            |client| watched.round(client, &mut on_event),
+            || open(config, &mut SecretResolver::new(), shutdown),
+            |client| {
+                let round = watched.round(client, &mut on_event);
+                round.map_err(|err| silenced(client, err))
+            },
         )?;
     }
 
@@ -142,7 +202,7 @@ struct Watched {
 impl Watched {
     /// Resolves the group and reads what it holds, which is what a later
     /// change is a change against.
-    fn arm(client: &mut GpeopleClientStd, name: &str) -> Result<Self> {
+    fn arm(client: &mut GpeopleHost, name: &str) -> Result<Self> {
         let group = resolve_group(client, name)?;
         let (persons, token) = list(client, None)?;
 
@@ -168,7 +228,7 @@ impl Watched {
     /// they were, and can simply be run again.
     fn round(
         &mut self,
-        client: &mut GpeopleClientStd,
+        client: &mut GpeopleHost,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
     ) -> Result<()> {
         let events = match list(client, Some(&self.token)) {
@@ -268,15 +328,12 @@ fn item(person: &GpeoplePerson) -> Item {
 
 /// Reads one listing to its end, every page of it, from `token` or from
 /// scratch, with the token the next round reads from.
-fn list(
-    client: &mut GpeopleClientStd,
-    token: Option<&str>,
-) -> Result<(Vec<GpeoplePerson>, String)> {
+fn list(client: &mut GpeopleHost, token: Option<&str>) -> Result<(Vec<GpeoplePerson>, String)> {
     let mut persons = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
-        let params = GpeopleConnectionsListParams {
+        let params = GpeopleConnectionListParams {
             page_size: Some(PERSON_PAGE),
             page_token: page_token.as_deref(),
             request_sync_token: true,
@@ -284,9 +341,8 @@ fn list(
             ..Default::default()
         };
         let page = client
-            .connections_list(PERSON_FIELDS, &params)
-            .context("cannot list google contacts")?
-            .response;
+            .connection_list(PERSON_FIELDS, &params)
+            .context("cannot list google contacts")?;
 
         persons.extend(page.connections);
 
@@ -301,7 +357,7 @@ fn list(
 /// Resolves a contact group by its name, case-insensitively, or by its
 /// resource name, with or without the `contactGroups/` prefix; `contacts`
 /// names every contact rather than a group, `None`.
-fn resolve_group(client: &mut GpeopleClientStd, name: &str) -> Result<Option<String>> {
+fn resolve_group(client: &mut GpeopleHost, name: &str) -> Result<Option<String>> {
     if name == EVERY_CONTACT {
         return Ok(None);
     }
@@ -313,14 +369,13 @@ fn resolve_group(client: &mut GpeopleClientStd, name: &str) -> Result<Option<Str
     let mut page_token: Option<String> = None;
 
     loop {
-        let params = GpeopleContactGroupsListParams {
+        let params = GpeopleContactGroupListParams {
             page_token: page_token.as_deref(),
             ..Default::default()
         };
         let page = client
-            .contact_groups_list(&[GpeopleGroupField::Name], &params)
-            .context("cannot list google contact groups")?
-            .response;
+            .contact_group_list(&[GpeopleGroupField::Name], &params)
+            .context("cannot list google contact groups")?;
 
         let found = page.contact_groups.into_iter().find(|group| {
             let named = |candidate: &Option<String>| {
@@ -353,16 +408,16 @@ fn resolve_group(client: &mut GpeopleClientStd, name: &str) -> Result<Option<Str
 fn is_expired(err: &Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GpeopleClientStdError>(),
-            Some(GpeopleClientStdError::Send(send)) if send.status() == Some(410)
+            cause.downcast_ref::<GpeopleClientError>(),
+            Some(GpeopleClientError::Send(send)) if send.status() == Some(410)
         )
     })
 }
 
 /// The code of a Google People refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GpeopleClientStdError::Send(GpeopleSendError::Api(err)) =
-        cause.downcast_ref::<GpeopleClientStdError>()?
+    let GpeopleClientError::Send(GpeopleSendError::Api(err)) =
+        cause.downcast_ref::<GpeopleClientError>()?
     else {
         return None;
     };
@@ -382,13 +437,22 @@ mod tests {
         GpeopleContactGroupMembership, GpeopleMembership, GpeoplePersonMetadata,
     };
 
-    use crate::{gpeople::*, scripted::Scripted};
+    use crate::{gpeople::*, http_script::answering};
+
+    /// A People host on a network answering `answers`.
+    fn scripted(answers: &[(&str, &str)]) -> GpeopleHost {
+        let (script, _) = answering(answers);
+        let context = GpeopleContext {
+            http_auth: SecretString::from("Bearer token"),
+        };
+
+        HttpHost::scripted(script, context)
+    }
 
     /// The failure a watch meets arming on every contact, whose listing
     /// is answered `status` and `body`.
     fn refused(status: &'static str, body: &'static str) -> anyhow::Error {
-        let stream = Scripted::answering(&[(status, body)]);
-        let mut client = GpeopleClientStd::new(stream, "token");
+        let mut client = scripted(&[(status, body)]);
         Watched::arm(&mut client, EVERY_CONTACT).err().unwrap()
     }
 
@@ -517,8 +581,7 @@ mod tests {
     fn a_group_the_account_lacks_is_addressbook_not_found() {
         let listing =
             r#"{"contactGroups":[{"resourceName":"contactGroups/friends","name":"Friends"}]}"#;
-        let stream = Scripted::answering(&[("200 OK", listing)]);
-        let mut client = GpeopleClientStd::new(stream, "token");
+        let mut client = scripted(&[("200 OK", listing)]);
         let err = resolve_group(&mut client, "work").unwrap_err();
 
         let code = crate::error::code(&err);

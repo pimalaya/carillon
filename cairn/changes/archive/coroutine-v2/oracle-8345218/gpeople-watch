@@ -1,0 +1,4 @@
+{"account":"a","backend":"gpeople","collections":[{"name":"addressbook","value":"contacts"}],"event":"session-opened","method":"poll"}
+{"account":"a","change":{"domain":"card","id":"people/c2","kind":"item-added"},"collection":{"name":"addressbook","value":"contacts"},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)

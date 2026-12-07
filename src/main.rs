@@ -95,6 +95,10 @@ mod gmail;
 #[cfg(feature = "gpeople")]
 mod gpeople;
 mod hook;
+#[cfg(any(feature = "jmap", dav, api))]
+mod http;
+#[cfg(all(test, api))]
+mod http_script;
 #[cfg(feature = "imap")]
 mod imap;
 #[cfg(feature = "jmap")]
@@ -104,15 +108,13 @@ mod json_schema;
 mod maildir;
 #[cfg(feature = "msgraph")]
 mod msgraph;
+#[cfg(network)]
+mod net;
 #[cfg(any(feature = "msgraph", feature = "gcal", feature = "gpeople"))]
 mod picture;
 #[cfg(feature = "pimdir")]
 mod pimdir;
 mod poll;
-#[cfg(any(feature = "imap", feature = "jmap", dav))]
-mod read;
-#[cfg(all(test, api))]
-mod scripted;
 mod stream;
 mod watch;
 

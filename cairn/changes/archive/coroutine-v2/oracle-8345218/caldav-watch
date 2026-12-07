@@ -1,0 +1,6 @@
+{"account":"a","backend":"caldav","collections":[{"name":"calendar","value":"work"}],"event":"session-opened","method":"poll"}
+{"account":"a","change":{"domain":"event","id":"/cal/alice/work/b.ics","kind":"item-added"},"collection":{"name":"calendar","value":"work"},"event":"changed"}
+{"account":"a","change":{"domain":"event","id":"/cal/alice/work/a.ics","kind":"item-changed"},"collection":{"name":"calendar","value":"work"},"event":"changed"}
+{"account":"a","change":{"domain":"event","id":"/cal/alice/work/a.ics","kind":"item-removed"},"collection":{"name":"calendar","value":"work"},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)

@@ -11,6 +11,7 @@
 //! event it did not change.
 
 use std::{
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,65 +21,97 @@ use std::{
 
 use anyhow::{Context, Error, Result, anyhow};
 use io_gcal::v3::{
-    client::{GcalClientStd, GcalClientStdError},
+    client::{GcalClient, GcalClientError},
     rest::{
-        calendar_list::list::GcalCalendarListListParams,
-        events::{GcalEvent, GcalEventStatus, list::GcalEventsListParams},
+        calendar_list::list::GcalCalendarListEntryListParams,
+        events::{GcalEvent, GcalEventStatus, list::GcalEventListParams},
     },
-    send::{GCAL_API_BASE, GcalSendError},
+    send::GcalSendError,
 };
 use log::{debug, trace};
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::stream::{Stream, TlsConnectOptions};
-use secrecy::ExposeSecret;
-use url::Url;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
     config::{gcal::GcalConfig, proxy::ProxyConfig},
     error::{self, ErrorCode, GoogleAnswer, google_code},
     event::{ItemSummary, WatchDomain, WatchEvent},
+    http::HttpHost,
+    net::SILENCE,
     picture::{self, Item, Known},
     poll,
 };
 
 /// How long the watch waits between two polls.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
-/// How long a read waits before the connection is given up.
-const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How many events one listing page asks for, the API's ceiling.
 const EVENT_PAGE: u32 = 2500;
 /// The calendar every account has, which needs no listing to find.
 const PRIMARY: &str = "primary";
 
-/// Opens a connection to the Calendar API, resolving the token through
-/// `resolver`.
-///
-/// The stream is opened here rather than by io-gcal, whose own connect
-/// takes no proxy.
-pub fn open(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<GcalClientStd> {
-    let url = Url::parse(GCAL_API_BASE)?;
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("The Calendar API URL `{url}` has no host"))?;
+/// Carillon's HTTP host serving the Calendar API.
+pub type GcalHost = HttpHost<GcalContext>;
 
+/// What io-gcal's client trait reads off the host.
+pub struct GcalContext {
+    /// The `Authorization` header value every request carries.
+    http_auth: SecretString,
+}
+
+impl GcalClient for GcalHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GcalClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GcalClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+}
+
+/// Opens a host for the Calendar API, resolving the token through
+/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
+/// most. Nothing is sent yet.
+pub fn open(
+    config: &GcalConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<GcalHost> {
     let alpn = config
         .alpn
         .clone()
         .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let opts = TlsConnectOptions {
-        tls: config.tls.clone().into_tls(alpn),
-        proxy: ProxyConfig::resolve(config.proxy.clone(), resolver)?,
-        ..Default::default()
-    };
-
-    let stream = Stream::connect_tls(host, url.port().unwrap_or(443), opts)?;
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-
+    let tls = config.tls.clone().into_tls(alpn.clone());
+    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
     let token = resolver.resolve(config.auth.token.clone())?;
+    let context = GcalContext {
+        http_auth: format!("Bearer {}", token.expose_secret()).into(),
+    };
 
     debug!("opened gcal connection");
 
-    Ok(GcalClientStd::new(stream, token.expose_secret()))
+    let shutdown = shutdown.clone();
+    Ok(HttpHost::new(
+        tls,
+        proxy,
+        alpn,
+        shutdown,
+        Some(SILENCE),
+        context,
+    ))
+}
+
+/// `err`, the server's silence named above it when the host read timed
+/// out on it.
+fn silenced(host: &GcalHost, err: Error) -> Error {
+    match host.silent() {
+        Some(silent) => err.context(silent),
+        None => err,
+    }
 }
 
 /// Opens the connection, resolves the calendar and reads one page of it,
@@ -86,15 +119,22 @@ pub fn open(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<GcalCl
 ///
 /// The read is what proves the token: `primary` resolves with no request.
 pub fn probe(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let mut client = open(config, resolver)?;
-    let id = resolve_calendar(&mut client, &config.calendar)?;
-    let params = GcalEventsListParams {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let mut client = open(config, resolver, &shutdown)?;
+    let read = read_one(&mut client, &config.calendar);
+    read.map_err(|err| silenced(&client, err))
+}
+
+/// Resolves the calendar `name` and reads one event of it.
+fn read_one(client: &mut GcalHost, name: &str) -> Result<()> {
+    let id = resolve_calendar(client, name)?;
+    let params = GcalEventListParams {
         max_results: Some(1),
         ..Default::default()
     };
 
     client
-        .events_list(&id, &params)
+        .event_list(&id, &params)
         .context("cannot read the watched calendar")?;
 
     Ok(())
@@ -113,8 +153,9 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new())?;
-    let mut watched = Watched::arm(&mut client, &config.calendar)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let armed = Watched::arm(&mut client, &config.calendar);
+    let mut watched = armed.map_err(|err| silenced(&client, err))?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -125,8 +166,11 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new()),
-            |client| watched.round(client, &mut on_event),
+            || open(config, &mut SecretResolver::new(), shutdown),
+            |client| {
+                let round = watched.round(client, &mut on_event);
+                round.map_err(|err| silenced(client, err))
+            },
         )?;
     }
 
@@ -146,7 +190,7 @@ struct Watched {
 impl Watched {
     /// Resolves the calendar and reads what it holds, which is what a
     /// later change is a change against.
-    fn arm(client: &mut GcalClientStd, name: &str) -> Result<Self> {
+    fn arm(client: &mut GcalHost, name: &str) -> Result<Self> {
         let id = resolve_calendar(client, name)?;
         let (events, token) = list(client, &id, None)?;
         let known = events.into_iter().filter_map(entry).collect::<Known>();
@@ -166,7 +210,7 @@ impl Watched {
     /// they were, and can simply be run again.
     fn round(
         &mut self,
-        client: &mut GcalClientStd,
+        client: &mut GcalHost,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
     ) -> Result<()> {
         let domain = WatchDomain::Event;
@@ -228,7 +272,7 @@ impl Watched {
 /// Reads one listing to its end, every page of it, from `token` or from
 /// scratch, with the token the next round reads from.
 fn list(
-    client: &mut GcalClientStd,
+    client: &mut GcalHost,
     calendar: &str,
     token: Option<&str>,
 ) -> Result<(Vec<GcalEvent>, String)> {
@@ -236,16 +280,15 @@ fn list(
     let mut page_token: Option<String> = None;
 
     loop {
-        let params = GcalEventsListParams {
+        let params = GcalEventListParams {
             max_results: Some(EVENT_PAGE),
             page_token: page_token.as_deref(),
             sync_token: token,
             ..Default::default()
         };
         let page = client
-            .events_list(calendar, &params)
-            .context("cannot list the watched calendar")?
-            .response;
+            .event_list(calendar, &params)
+            .context("cannot list the watched calendar")?;
 
         events.extend(page.items);
 
@@ -274,7 +317,7 @@ fn entry(event: GcalEvent) -> Option<(String, Item)> {
 
 /// Resolves a calendar by its summary, case-insensitively, or by id,
 /// `primary` needing no listing.
-fn resolve_calendar(client: &mut GcalClientStd, name: &str) -> Result<String> {
+fn resolve_calendar(client: &mut GcalHost, name: &str) -> Result<String> {
     if name == PRIMARY {
         return Ok(String::from(PRIMARY));
     }
@@ -291,19 +334,18 @@ fn resolve_calendar(client: &mut GcalClientStd, name: &str) -> Result<String> {
 
 /// Lists the account's calendars, each by id and by the summary it shows
 /// under, the account's own override first.
-pub fn calendars(client: &mut GcalClientStd) -> Result<Vec<(String, String)>> {
+pub fn calendars(client: &mut GcalHost) -> Result<Vec<(String, String)>> {
     let mut calendars = Vec::new();
     let mut page_token: Option<String> = None;
 
     loop {
-        let params = GcalCalendarListListParams {
+        let params = GcalCalendarListEntryListParams {
             page_token: page_token.as_deref(),
             ..Default::default()
         };
         let page = client
-            .calendar_list_list(&params)
-            .context("cannot list google calendars")?
-            .response;
+            .calendar_list_entry_list(&params)
+            .context("cannot list google calendars")?;
 
         calendars.extend(page.items.into_iter().filter_map(|entry| {
             let summary = entry.summary_override.or(entry.summary).unwrap_or_default();
@@ -321,16 +363,15 @@ pub fn calendars(client: &mut GcalClientStd) -> Result<Vec<(String, String)>> {
 fn is_expired(err: &Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GcalClientStdError>(),
-            Some(GcalClientStdError::Send(send)) if send.is_sync_token_expired()
+            cause.downcast_ref::<GcalClientError>(),
+            Some(GcalClientError::Send(send)) if send.is_sync_token_expired()
         )
     })
 }
 
 /// The code of a Google Calendar refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GcalClientStdError::Send(GcalSendError::Api(err)) =
-        cause.downcast_ref::<GcalClientStdError>()?
+    let GcalClientError::Send(GcalSendError::Api(err)) = cause.downcast_ref::<GcalClientError>()?
     else {
         return None;
     };
@@ -346,13 +387,22 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use crate::{gcal::*, scripted::Scripted};
+    use crate::{gcal::*, http_script::answering};
+
+    /// A Calendar host on a network answering `answers`.
+    fn scripted(answers: &[(&str, &str)]) -> GcalHost {
+        let (script, _) = answering(answers);
+        let context = GcalContext {
+            http_auth: SecretString::from("Bearer token"),
+        };
+
+        HttpHost::scripted(script, context)
+    }
 
     /// The failure a watch meets arming on a named calendar, whose
     /// listing is answered `status` and `body`.
     fn refused(status: &'static str, body: &'static str) -> anyhow::Error {
-        let stream = Scripted::answering(&[(status, body)]);
-        let mut client = GcalClientStd::new(stream, "token");
+        let mut client = scripted(&[(status, body)]);
         Watched::arm(&mut client, "work").err().unwrap()
     }
 
@@ -447,8 +497,7 @@ mod tests {
     #[test]
     fn a_calendar_the_account_lacks_is_calendar_not_found() {
         let listing = r#"{"items":[{"id":"primary@example.org","summary":"Alice"}]}"#;
-        let stream = Scripted::answering(&[("200 OK", listing)]);
-        let mut client = GcalClientStd::new(stream, "token");
+        let mut client = scripted(&[("200 OK", listing)]);
         let err = resolve_calendar(&mut client, "work").unwrap_err();
 
         let code = crate::error::code(&err);

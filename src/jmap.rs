@@ -15,7 +15,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Write,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -23,25 +23,24 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use io_http::coroutine::HttpSendError;
 use io_jmap::{
     calendars::calendar_event::{
         get::JmapCalendarEventGetOptions,
         query::{JmapCalendarEventFilter, JmapCalendarEventQueryOptions},
     },
-    client::{JmapClientStd, JmapClientStdConnectOptions, JmapClientStdError},
-    coroutine::{JmapCoroutine, JmapCoroutineState},
+    client::{JmapClient, JmapClientError},
     rfc8620::{
         changes::JmapChangesOutput,
         error::JmapMethodError,
         event_source::{
             JmapCloseAfter, JmapStateChange,
-            subscribe::{
-                JmapEventSource, JmapEventSourceError, JmapEventSourceOptions, JmapEventSourceYield,
-            },
+            subscribe::{JmapEventSourceError, JmapEventSourceEvent, JmapEventSourceOptions},
         },
         send::JmapSendError,
+        session::JmapSession,
         session_get::JmapSessionGetError,
     },
     rfc8621::{
@@ -59,7 +58,6 @@ use io_jmap::{
 };
 use log::{debug, trace, warn};
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{retry::Retry, stream::Stream};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
@@ -71,14 +69,14 @@ use crate::{
     },
     error::{self, ErrorCode},
     event::{ItemSummary, WatchDomain, WatchEvent},
+    http::HttpHost,
     poll,
-    read::{self, ReadOutcome},
 };
 
 /// How long the watch waits between two polls.
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
-/// Per-read scratch buffer for the event stream.
-const READ_BUF: usize = 8 * 1024;
+/// How long a request may go unanswered before it fails.
+const REQUEST_SILENCE: Duration = Duration::from_secs(5);
 /// How many items one baseline page or one `/get` asks for, at most.
 const PAGE: u64 = 500;
 /// How many times a baseline is listed before a collection that keeps
@@ -87,36 +85,89 @@ const LISTINGS: usize = 3;
 /// How many pings an event stream may miss, nothing read, before it is taken
 /// for dead and opened again.
 const PINGS_MISSED: u64 = 3;
+
+/// Carillon's HTTP host serving JMAP.
+pub type JmapHost = HttpHost<JmapContext>;
+
+/// What io-jmap's client trait reads off the host.
+pub struct JmapContext {
+    /// The `Authorization` header value every request carries.
+    http_auth: SecretString,
+    /// The session the methods address, once read.
+    session: Option<Arc<JmapSession>>,
+}
+
+impl JmapClient for JmapHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, JmapClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        JmapClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn session(&self) -> Option<&Arc<JmapSession>> {
+        self.context.session.as_ref()
+    }
+
+    fn set_session(&mut self, session: Arc<JmapSession>) {
+        self.context.session = Some(session);
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+}
+
 /// Opens a JMAP session against the configured server, resolving its
 /// credential through `resolver`, so a caller opening several backends of
 /// one account spawns each distinct credential command once.
-pub fn open(config: &JmapConfig, resolver: &mut SecretResolver) -> Result<(JmapClientStd, Url)> {
+pub fn open(config: &JmapConfig, resolver: &mut SecretResolver) -> Result<(JmapHost, Url)> {
+    let shutdown = Arc::new(AtomicBool::new(false));
+    connect(config, resolver, &shutdown, Some(REQUEST_SILENCE))
+}
+
+/// Opens a session as [`open`] does, on a host whose reads see `shutdown`
+/// and wait `silence` at most.
+///
+/// A request waits [`REQUEST_SILENCE`] at most, which bounds a poll against a
+/// server that stopped answering, and so how long a Ctrl+C waits.
+fn connect(
+    config: &JmapConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+    silence: Option<Duration>,
+) -> Result<(JmapHost, Url)> {
     let alpn = config
         .alpn
         .clone()
-        .unwrap_or_else(JmapClientStd::default_alpn);
-    let tls = config.tls.clone().into_tls(alpn);
+        .unwrap_or_else(|| vec![String::from("http/1.1")]);
+    let tls = config.tls.clone().into_tls(alpn.clone());
 
     let url = parse_server(&config.server)?;
-    let auth = http_auth(config.auth.clone(), resolver)?;
-    let opts = JmapClientStdConnectOptions {
-        tls,
-        proxy: ProxyConfig::resolve(config.proxy.clone(), resolver)?,
+    let context = JmapContext {
+        http_auth: http_auth(config.auth.clone(), resolver)?,
+        session: None,
     };
+    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
 
-    let mut client = JmapClientStd::connect(&url, auth, opts)?;
+    let mut host = JmapHost::new(tls, proxy, alpn, shutdown.clone(), silence, context);
 
-    // NOTE: io-jmap arms a five-second read deadline to wake a caller up,
-    // which pimalaya-stream retries away for a minute by default. Handing
-    // the failures back is what bounds a poll against a server that
-    // stopped answering, and so how long a Ctrl+C waits.
-    if let Some(stream) = client.stream.as_any_mut().downcast_mut::<Stream>() {
-        stream.retry = Retry::Never;
+    if let Err(err) = host.session_get(&url) {
+        return Err(silenced(&host, err.into()));
     }
 
-    client.session_get(&url)?;
+    Ok((host, url))
+}
 
-    Ok((client, url))
+/// `err`, the server's silence named above it when the host read timed
+/// out on it.
+fn silenced(host: &JmapHost, err: anyhow::Error) -> anyhow::Error {
+    match host.silent() {
+        Some(silent) => err.context(silent),
+        None => err,
+    }
 }
 
 /// Renders the configuration as the `Authorization` header value io-jmap
@@ -170,7 +221,7 @@ pub fn watch_poll(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let (mut client, mut watched) = arm(config)?;
+    let (mut client, mut watched) = arm(config, shutdown)?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -209,7 +260,7 @@ pub fn watch_push(
     on_open: impl FnOnce(),
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
-    let (mut client, mut watched) = arm(config)?;
+    let (mut client, mut watched) = arm(config, shutdown)?;
     on_open();
     let mut last_event_id = None;
 
@@ -232,14 +283,15 @@ pub fn watch_push(
 
     Ok(())
 }
-
 /// Opens the session and reads every configured collection as it stands.
-fn arm(config: &JmapConfig) -> Result<(JmapClientStd, Vec<Watched>)> {
-    let (mut client, _url) = open(config, &mut SecretResolver::new())?;
+fn arm(config: &JmapConfig, shutdown: &Arc<AtomicBool>) -> Result<(JmapHost, Vec<Watched>)> {
+    let resolver = &mut SecretResolver::new();
+    let (mut client, _url) = connect(config, resolver, shutdown, Some(REQUEST_SILENCE))?;
     let mut watched = Vec::new();
 
     for (domain, collection) in config.collections() {
-        watched.push(Watched::arm(&mut client, domain, collection.value)?);
+        let armed = Watched::arm(&mut client, domain, collection.value);
+        watched.push(armed.map_err(|err| silenced(&client, err))?);
     }
 
     Ok((client, watched))
@@ -248,25 +300,30 @@ fn arm(config: &JmapConfig) -> Result<(JmapClientStd, Vec<Watched>)> {
 /// Runs one round per watched collection, each retried once on a fresh
 /// session ([`poll::retried`]), its credential resolved again.
 fn rounds(
-    client: &mut JmapClientStd,
+    client: &mut JmapHost,
     config: &JmapConfig,
     watched: &mut [Watched],
     resolve: bool,
-    shutdown: &AtomicBool,
+    shutdown: &Arc<AtomicBool>,
     on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     for watched in watched {
         poll::retried(
             client,
             shutdown,
-            || Ok(open(config, &mut SecretResolver::new())?.0),
-            |client| watched.round(client, resolve, on_event),
+            || {
+                let resolver = &mut SecretResolver::new();
+                Ok(connect(config, resolver, shutdown, Some(REQUEST_SILENCE))?.0)
+            },
+            |client| {
+                let round = watched.round(client, resolve, on_event);
+                round.map_err(|err| silenced(client, err))
+            },
         )?;
     }
 
     Ok(())
 }
-
 /// One collection the watch holds a picture of, in one domain.
 struct Watched {
     /// What the collection holds, which picks the methods it is read
@@ -300,7 +357,7 @@ impl Watched {
     ///
     /// The state is read before the listing, so an item moving meanwhile is
     /// reported by the first round rather than lost between the two.
-    fn arm(client: &mut JmapClientStd, domain: WatchDomain, name: &str) -> Result<Self> {
+    fn arm(client: &mut JmapHost, domain: WatchDomain, name: &str) -> Result<Self> {
         let id = match domain {
             WatchDomain::Message => resolve_mailbox(client, name)?,
             WatchDomain::Card => resolve_addressbook(client, name)?,
@@ -329,7 +386,7 @@ impl Watched {
 
     /// Reads the state this domain stands at, through a `/get` naming no
     /// id.
-    fn current_state(&self, client: &mut JmapClientStd) -> Result<String> {
+    fn current_state(&self, client: &mut JmapHost) -> Result<String> {
         Ok(match self.domain {
             WatchDomain::Message => {
                 client
@@ -364,7 +421,7 @@ impl Watched {
     }
 
     /// Lists what the collection holds.
-    fn list(&self, client: &mut JmapClientStd) -> Result<Known> {
+    fn list(&self, client: &mut JmapHost) -> Result<Known> {
         match self.domain {
             WatchDomain::Message => baseline_mailbox(client, &self.id),
             WatchDomain::Card => baseline_addressbook(client, &self.id),
@@ -400,7 +457,7 @@ impl Watched {
     /// the state at the last answer it completed.
     fn round(
         &mut self,
-        client: &mut JmapClientStd,
+        client: &mut JmapHost,
         resolve: bool,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
     ) -> Result<()> {
@@ -438,7 +495,7 @@ impl Watched {
     /// an event the gap hides is not told.
     fn rebase(
         &mut self,
-        client: &mut JmapClientStd,
+        client: &mut JmapHost,
         resolve: bool,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
     ) -> Result<()> {
@@ -499,7 +556,7 @@ impl Watched {
     /// hands back.
     fn apply(
         &mut self,
-        client: &mut JmapClientStd,
+        client: &mut JmapHost,
         changes: JmapChangesOutput,
         resolve: bool,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
@@ -561,7 +618,7 @@ impl Watched {
     }
 
     /// Asks this domain's `/changes` what moved since `state`.
-    fn changes(&self, client: &mut JmapClientStd) -> Result<JmapChangesOutput> {
+    fn changes(&self, client: &mut JmapHost) -> Result<JmapChangesOutput> {
         let state = self.state.clone();
 
         Ok(match self.domain {
@@ -580,12 +637,7 @@ impl Watched {
     /// Reads `ids` through this domain's `/get`, in as many calls as the
     /// session's `maxObjectsInGet` asks for (RFC 8620 §5.1), keeping what
     /// membership and, for mail, keywords and the envelope need.
-    fn fetch(
-        &self,
-        client: &mut JmapClientStd,
-        ids: Vec<String>,
-        resolve: bool,
-    ) -> Result<Vec<Member>> {
+    fn fetch(&self, client: &mut JmapHost, ids: Vec<String>, resolve: bool) -> Result<Vec<Member>> {
         let limit = get_limit(client) as usize;
         let mut members = Vec::with_capacity(ids.len());
 
@@ -599,7 +651,7 @@ impl Watched {
     /// Reads `ids` through one call of this domain's `/get`.
     fn fetch_chunk(
         &self,
-        client: &mut JmapClientStd,
+        client: &mut JmapHost,
         ids: Vec<String>,
         resolve: bool,
     ) -> Result<Vec<Member>> {
@@ -750,9 +802,9 @@ fn summarize(email: &JmapEmail) -> ItemSummary {
 /// the states as they stand the moment the stream opens (Fastmail does),
 /// and a frame with an empty `changed` map is its keep-alive. The stream
 /// is asked to stay open (`closeafter=no`) and dropped on news, since
-/// not every server ends it after a state event when asked to. A read
-/// that times out is the wakeup this loop arms to look at the shutdown
-/// flag. A stream that sent nothing, its pings included, for
+/// not every server ends it after a state event when asked to. Its host
+/// reads in slices that look at the shutdown flag, and a stream that
+/// sent nothing, its pings included, for
 /// [`PINGS_MISSED`] pings is taken for dead and handed back as ended, to
 /// be opened again.
 ///
@@ -768,91 +820,95 @@ fn subscribe(
     last_event_id: &mut Option<String>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<bool> {
-    let (mut source, _url) = open(config, &mut SecretResolver::new())?;
-    let session = source
-        .session()
-        .ok_or_else(|| anyhow!("The JMAP session was not read"))?;
+    let resolver = &mut SecretResolver::new();
+    let (mut source, _url) = connect(config, resolver, shutdown, Some(REQUEST_SILENCE))?;
     let types: Vec<&str> = watched.iter().map(Watched::type_name).collect();
     let opts = JmapEventSourceOptions {
         last_event_id: last_event_id.clone(),
+        ..Default::default()
     };
-    let mut coroutine = JmapEventSource::new(
-        session,
-        &source.http_auth,
-        &types,
-        ping,
-        JmapCloseAfter::No,
-        shutdown.clone(),
-        opts,
-    )?;
 
     let silence = match ping {
-        0 => Duration::MAX,
-        ping => Duration::from_secs(ping * PINGS_MISSED),
+        0 => None,
+        ping => Some(Duration::from_secs(ping * PINGS_MISSED)),
     };
-    let mut buf = [0u8; READ_BUF];
-    let mut arg: Option<Vec<u8>> = None;
+    source.set_silence(silence);
+
+    let opened = source.event_source_open(&types, ping, JmapCloseAfter::No, opts);
+    let mut stream = match opened {
+        Ok(stream) => stream,
+        Err(_) if source.silent().is_some() => {
+            debug!("jmap event stream missed {PINGS_MISSED} pings before its head, reopening it");
+            return Ok(false);
+        }
+        Err(err) if lost_before_head(&err) => {
+            debug!("jmap event stream lost before its head, reopening it: {err}");
+            return Ok(false);
+        }
+        Err(err) => return Err(silenced(&source, err.into())),
+    };
 
     loop {
-        match coroutine.resume(arg.take().as_deref()) {
-            JmapCoroutineState::Yielded(JmapEventSourceYield::Frame { change, id }) => {
-                trace!("jmap state change: {change:?}");
+        match source.event_source_next(&mut stream) {
+            Ok(Some(JmapEventSourceEvent::Change(frame))) => {
+                trace!("jmap state change: {:?}", frame.change);
 
-                if let Some(id) = id.filter(|id| !id.is_empty()) {
+                if let Some(id) = frame.id.filter(|id| !id.is_empty()) {
                     *last_event_id = Some(id);
                 }
 
-                if watched.iter().any(|watched| watched.moved(&change)) {
+                if watched.iter().any(|watched| watched.moved(&frame.change)) {
                     return Ok(true);
                 }
             }
-            JmapCoroutineState::Yielded(JmapEventSourceYield::WantsRead) => {
-                match read::read(&mut source.stream, &mut buf, shutdown, silence)
-                    .context("read failed")?
-                {
-                    ReadOutcome::Bytes(read) => arg = Some(buf[..read].to_vec()),
-                    ReadOutcome::Closed | ReadOutcome::Shutdown => return Ok(false),
-                    ReadOutcome::Silent => {
-                        debug!("jmap event stream missed {PINGS_MISSED} pings, reopening it");
-                        return Ok(false);
-                    }
-                }
+            Ok(Some(JmapEventSourceEvent::Ping)) => continue,
+            Ok(None) => return Ok(false),
+            Err(_) if shutdown.load(Ordering::SeqCst) => return Ok(false),
+            Err(_) if source.silent().is_some() => {
+                debug!("jmap event stream missed {PINGS_MISSED} pings, reopening it");
+                return Ok(false);
             }
-            JmapCoroutineState::Yielded(JmapEventSourceYield::WantsWrite(bytes)) => {
-                source.stream.write_all(&bytes).context("write failed")?;
-            }
-            JmapCoroutineState::Complete(Ok(())) => return Ok(false),
-            JmapCoroutineState::Complete(Err(err)) => return Err(err.into()),
+            Err(err) => return Err(silenced(&source, err.into())),
         }
     }
 }
 
+/// Whether an event stream failed on its connection once it was open:
+/// ended, failed or interrupted by a shutdown while its head was read,
+/// which the subscription opens again from its last event id, as a
+/// stream ending later is, or stops at once on a shutdown. A connection
+/// that could not open, and any answer of the server, are failures.
+fn lost_before_head(err: &JmapClientError) -> bool {
+    matches!(
+        err.http_send_error(),
+        Some(HttpSendError::Send(_) | HttpSendError::Net(_))
+    )
+}
 /// The code of a JMAP refusal in an error chain, read from the HTTP status
 /// the session, a method call or the event source was answered with: a
 /// 403 is `permission-denied`, a 429 `rate-limited`, a 507
 /// `quota-exceeded`. Carillon only reads, so no `SetError` arises.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let status = if let Some(err) = cause.downcast_ref::<JmapSendError>() {
-        match err {
-            JmapSendError::HttpStatus(status) | JmapSendError::Request { status, .. } => *status,
-            _ => return None,
-        }
-    } else if let Some(err) = cause.downcast_ref::<JmapClientStdError>() {
-        match err {
-            JmapClientStdError::SessionGet(JmapSessionGetError::HttpStatus(status)) => *status,
-            _ => return None,
-        }
-    } else {
-        match cause.downcast_ref::<JmapEventSourceError>()? {
-            JmapEventSourceError::HttpStatus(status) => *status,
-            _ => return None,
-        }
+    let status = match cause.downcast_ref::<JmapClientError>() {
+        Some(JmapClientError::Send(err)) => send_status(err)?,
+        Some(JmapClientError::SessionGet(JmapSessionGetError::HttpStatus(status))) => *status,
+        Some(JmapClientError::EventSource(JmapEventSourceError::HttpStatus(status))) => *status,
+        Some(_) => return None,
+        None => send_status(cause.downcast_ref::<JmapSendError>()?)?,
     };
 
     match status {
         403 => Some(ErrorCode::PermissionDenied),
         429 => Some(ErrorCode::RateLimited),
         507 => Some(ErrorCode::QuotaExceeded),
+        _ => None,
+    }
+}
+
+/// The HTTP status a JMAP request was refused with.
+fn send_status(err: &JmapSendError) -> Option<u16> {
+    match err {
+        JmapSendError::HttpStatus(status) | JmapSendError::Request { status, .. } => Some(*status),
         _ => None,
     }
 }
@@ -870,7 +926,7 @@ fn cannot_calculate(err: &anyhow::Error) -> bool {
 }
 
 /// Lists what the watched mailbox holds, with each message's keywords.
-fn baseline_mailbox(client: &mut JmapClientStd, mailbox_id: &str) -> Result<Known> {
+fn baseline_mailbox(client: &mut JmapHost, mailbox_id: &str) -> Result<Known> {
     baseline(client, |client, position, limit| {
         let filter = JmapEmailFilter {
             in_mailbox: Some(mailbox_id.to_string()),
@@ -901,7 +957,7 @@ fn baseline_mailbox(client: &mut JmapClientStd, mailbox_id: &str) -> Result<Know
 }
 
 /// Lists what the watched addressbook holds.
-fn baseline_addressbook(client: &mut JmapClientStd, addressbook_id: &str) -> Result<Known> {
+fn baseline_addressbook(client: &mut JmapHost, addressbook_id: &str) -> Result<Known> {
     baseline(client, |client, position, limit| {
         let filter = JmapContactCardFilter {
             in_address_book: Some(addressbook_id.to_string()),
@@ -932,7 +988,7 @@ fn baseline_addressbook(client: &mut JmapClientStd, addressbook_id: &str) -> Res
 }
 
 /// Lists what the watched calendar holds, one id per series.
-fn baseline_calendar(client: &mut JmapClientStd, calendar_id: &str) -> Result<Known> {
+fn baseline_calendar(client: &mut JmapHost, calendar_id: &str) -> Result<Known> {
     baseline(client, |client, position, limit| {
         let filter = JmapCalendarEventFilter {
             in_calendar: Some(calendar_id.to_string()),
@@ -969,8 +1025,8 @@ fn baseline_calendar(client: &mut JmapClientStd, calendar_id: &str) -> Result<Kn
 /// one, so a listing whose count does not end as the server's `total` is
 /// read again from the start, [`LISTINGS`] times at most.
 fn baseline(
-    client: &mut JmapClientStd,
-    mut list: impl FnMut(&mut JmapClientStd, u64, u64) -> Result<Page>,
+    client: &mut JmapHost,
+    mut list: impl FnMut(&mut JmapHost, u64, u64) -> Result<Page>,
 ) -> Result<Known> {
     let limit = get_limit(client);
 
@@ -1009,7 +1065,7 @@ fn baseline(
 
 /// How many ids one `/get` or one listing page asks for: the session's
 /// `maxObjectsInGet` (RFC 8620 §2), [`PAGE`] at most.
-fn get_limit(client: &JmapClientStd) -> u64 {
+fn get_limit(client: &JmapHost) -> u64 {
     client
         .session()
         .and_then(|session| session.core_capability().max_objects_in_get)
@@ -1022,7 +1078,7 @@ fn get_limit(client: &JmapClientStd) -> u64 {
 /// The name matches case-insensitively, then falls back to the
 /// special-use role, so `INBOX` finds the inbox on a server naming it in
 /// another language.
-fn resolve_mailbox(client: &mut JmapClientStd, mailbox: &str) -> Result<String> {
+fn resolve_mailbox(client: &mut JmapHost, mailbox: &str) -> Result<String> {
     let listed = client
         .mailbox_get(Default::default())
         .context("cannot list mailboxes")?;
@@ -1050,7 +1106,7 @@ fn resolve_mailbox(client: &mut JmapClientStd, mailbox: &str) -> Result<String> 
 }
 
 /// Resolves an addressbook, by name case-insensitively or by id.
-fn resolve_addressbook(client: &mut JmapClientStd, addressbook: &str) -> Result<String> {
+fn resolve_addressbook(client: &mut JmapHost, addressbook: &str) -> Result<String> {
     let listed = client
         .address_book_get(Default::default())
         .context("cannot list addressbooks")?;
@@ -1067,7 +1123,7 @@ fn resolve_addressbook(client: &mut JmapClientStd, addressbook: &str) -> Result<
 }
 
 /// Resolves a calendar, by name case-insensitively or by id.
-fn resolve_calendar(client: &mut JmapClientStd, calendar: &str) -> Result<String> {
+fn resolve_calendar(client: &mut JmapHost, calendar: &str) -> Result<String> {
     let listed = client
         .calendar_get(Default::default())
         .context("cannot list calendars")?;
@@ -1158,7 +1214,7 @@ struct Page {
 mod tests {
     use std::{
         fs,
-        io::{BufRead, BufReader, Read},
+        io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         path::Path,
         sync::{Mutex, mpsc},
@@ -1383,6 +1439,15 @@ mod tests {
         /// Whether the event stream sends its head and then nothing, as a
         /// stream gone dead reads.
         silent: bool,
+        /// How often the event stream pings, sending nothing else, when
+        /// set.
+        pings: Option<Duration>,
+        /// Whether a method call is never answered.
+        silent_api: bool,
+        /// Whether the event stream closes before its head.
+        dropped: bool,
+        /// How many event streams were opened.
+        subscriptions: u64,
         /// The oldest Email state `Email/changes` reads from, an older one
         /// answered `cannotCalculateChanges`, as a server whose history no
         /// longer reaches that far.
@@ -1455,8 +1520,15 @@ mod tests {
             }
 
             if path.starts_with("/es") {
+                mock.subscriptions += 1;
+
+                if mock.dropped {
+                    return;
+                }
+
                 let state = mock.held + 1;
                 let silent = mock.silent;
+                let pings = mock.pings;
                 drop(mock);
                 let frame = format!(
                     "event: state\ndata: {{\"@type\":\"StateChange\",\
@@ -1465,9 +1537,32 @@ mod tests {
                 let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
                             Transfer-Encoding: chunked\r\n\r\n";
                 let chunk = format!("{head}{:x}\r\n{frame}\r\n", frame.len());
-                let chunk = if silent { String::from(head) } else { chunk };
+                let chunk = if silent || pings.is_some() {
+                    String::from(head)
+                } else {
+                    chunk
+                };
                 stream.write_all(chunk.as_bytes()).unwrap();
+
+                if let Some(every) = pings {
+                    let ping = "event: ping\ndata: {}\n\n";
+                    let ping = format!("{:x}\r\n{ping}\r\n", ping.len());
+
+                    loop {
+                        thread::sleep(every);
+                        if stream.write_all(ping.as_bytes()).is_err() {
+                            return;
+                        }
+                    }
+                }
+
                 let _ = reader.read_line(&mut String::new());
+                return;
+            }
+
+            if mock.silent_api && !body.is_empty() {
+                drop(mock);
+                thread::sleep(Duration::from_secs(30));
                 return;
             }
 
@@ -1634,7 +1729,7 @@ mod tests {
     }
 
     /// A session opened on [`serve`] answering from `mock`, its token `T1`.
-    fn opened(mock: Mock) -> (JmapClientStd, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
+    fn opened(mock: Mock) -> (JmapHost, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         fs::write(&token, "T1").unwrap();
@@ -1651,7 +1746,7 @@ mod tests {
 
     /// A session opened on `T1`, the server then taking `T2` alone, as a
     /// token rotating while the watch holds it.
-    fn expired() -> (JmapClientStd, JmapConfig, TempDir) {
+    fn expired() -> (JmapHost, JmapConfig, TempDir) {
         let held = Mock {
             held: 1,
             ..Default::default()
@@ -1669,7 +1764,7 @@ mod tests {
         let (mut client, config, _dir) = expired();
         let mut watched = [watched(WatchDomain::Message)];
         watched[0].state = String::from("s1");
-        let shutdown = AtomicBool::new(false);
+        let shutdown = Arc::new(AtomicBool::new(false));
 
         let round = rounds(
             &mut client,
@@ -1785,6 +1880,76 @@ mod tests {
         assert_eq!(Ok(false), news);
     }
 
+    /// A method call the server never answers fails once the request's
+    /// silence passed, saying so.
+    #[test]
+    fn a_request_the_server_never_answers_fails() {
+        let silent = Mock {
+            held: 1,
+            silent_api: true,
+            ..Default::default()
+        };
+        let (mut client, _config, _mock, _dir) = opened(silent);
+        let (sent, got) = mpsc::channel();
+
+        thread::spawn(move || {
+            let armed = Watched::arm(&mut client, WatchDomain::Message, "INBOX");
+            let armed = armed.map_err(|err| format!("{:#}", silenced(&client, err)));
+            sent.send(armed.map(drop)).unwrap();
+        });
+
+        let armed = got.recv_timeout(REQUEST_SILENCE * 2).unwrap();
+        let err = armed.unwrap_err();
+        assert!(err.contains("sent nothing"), "{err}");
+    }
+    /// A stream closed before its head is opened again, as one ending
+    /// later is, rather than failing the session.
+    #[test]
+    fn a_stream_lost_before_its_head_is_opened_again() {
+        let dropping = Mock {
+            held: 1,
+            dropped: true,
+            ..Default::default()
+        };
+        let (_client, config, _mock, _dir) = opened(dropping);
+        let mut watched = watched(WatchDomain::Message);
+        watched.state = String::from("s1");
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let news = subscribe(&config, &[watched], 1, &mut None, &shutdown);
+        assert!(!news.unwrap());
+    }
+
+    /// A stream pinging slower than a request may stay silent, but within
+    /// its three pings, stays open: its deadline is its pings'.
+    #[test]
+    fn a_stream_pinging_slower_than_a_request_stays_open() {
+        let pinging = Mock {
+            held: 1,
+            pings: Some(REQUEST_SILENCE + Duration::from_secs(2)),
+            ..Default::default()
+        };
+        let (_client, config, mock, _dir) = opened(pinging);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let stopper = shutdown.clone();
+        let (sent, got) = mpsc::channel();
+
+        thread::spawn(move || {
+            let mut watched = watched(WatchDomain::Message);
+            watched.state = String::from("s1");
+            let news = subscribe(&config, &[watched], 3, &mut None, &shutdown);
+            sent.send(news.map_err(|err| err.to_string())).unwrap();
+        });
+
+        thread::sleep(REQUEST_SILENCE * 3);
+        assert!(got.try_recv().is_err(), "the stream ended before the stop");
+        poll::stop(&stopper);
+
+        let news = got.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(Ok(false), news);
+        assert_eq!(1, mock.lock().unwrap().subscriptions);
+    }
+
     #[test]
     fn changes_it_cannot_calculate_are_read_from_a_listing() {
         let held = Mock {
@@ -1793,7 +1958,7 @@ mod tests {
         };
         let (mut client, config, mock, _dir) = opened(held);
         let mut watched = [Watched::arm(&mut client, WatchDomain::Message, "INBOX").unwrap()];
-        let shutdown = AtomicBool::new(false);
+        let shutdown = Arc::new(AtomicBool::new(false));
         let mut events = Vec::new();
 
         {

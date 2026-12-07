@@ -1,0 +1,348 @@
+{
+  "$defs": {
+    "AccountCheck": {
+      "description": "One account checked, one outcome per backend.",
+      "properties": {
+        "account": {
+          "description": "The account that was checked.",
+          "type": "string"
+        },
+        "backends": {
+          "description": "One entry per backend the account declares and `--backend` allows.",
+          "items": {
+            "$ref": "#/$defs/BackendCheck"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "account",
+"backends"
+      ],
+      "type": "object"
+    },
+    "BackendCheck": {
+      "description": "Outcome of checking one backend's connection.",
+      "properties": {
+        "backend": {
+          "description": "The backend that was checked.",
+          "type": "string"
+        },
+        "code": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ErrorCode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The stable code of the failure, `null` when it answered or the\nfailure carries none."
+        },
+        "error": {
+          "description": "Why it did not answer, `null` when it did.",
+          "type": [
+            "string",
+"null"
+          ]
+        },
+        "ok": {
+          "description": "Whether it answered.",
+          "type": "boolean"
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BackendCheckTls"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The TLS the connection was configured with, `null` for a local\nbackend or a cleartext connection."
+        }
+      },
+      "required": [
+        "backend",
+        "ok",
+        "code",
+        "error",
+"tls"
+      ],
+      "type": "object"
+    },
+    "BackendCheckTls": {
+      "description": "The TLS a backend connection is configured with, as the binary's\n`tls` table resolves it: `null` where the build's default answers.",
+      "properties": {
+        "cert": {
+          "description": "The PEM certificate trusted beside the platform's; `null` for the\nplatform's alone.",
+          "type": [
+            "string",
+"null"
+          ]
+        },
+        "clientCert": {
+          "description": "The PEM client certificate presented; `null` for none.",
+          "type": [
+            "string",
+"null"
+          ]
+        },
+        "crypto": {
+          "description": "The cryptographic provider of rustls, `aws` or `ring`; `null` for\nthe build's first.",
+          "type": [
+            "string",
+"null"
+          ]
+        },
+        "provider": {
+          "description": "The TLS implementation, `rustls` or `native-tls`; `null` for the\nbuild's first.",
+          "type": [
+            "string",
+"null"
+          ]
+        }
+      },
+      "required": [
+        "provider",
+        "crypto",
+        "cert",
+"clientCert"
+      ],
+      "type": "object"
+    },
+    "ErrorCode": {
+      "description": "The stable codes, each serialised in kebab-case.",
+      "oneOf": [
+        {
+          "const": "permission-denied",
+          "description": "The server refused the account: an HTTP 403 that is no rate limit\nand, on DAV, names no precondition but `need-privileges` (RFC 3744\n§7.1.1), or an IMAP `NOPERM` (RFC 5530 §3).",
+          "type": "string"
+        },
+        {
+          "const": "quota-exceeded",
+          "description": "The account is over its quota: an HTTP 507, a DAV\n`quota-not-exceeded` (RFC 4331 §6), Graph's `ErrorQuotaExceeded`, or\nan IMAP `OVERQUOTA` (RFC 5530 §3).",
+          "type": "string"
+        },
+        {
+          "const": "rate-limited",
+          "description": "The server throttled the request: an HTTP 429, or a Google 403\nnaming a rate limit or a quota. carillon sends no request twice.",
+          "type": "string"
+        },
+        {
+          "const": "mailbox-not-found",
+          "description": "The mailbox a backend watches does not exist: nothing was watched.",
+          "type": "string"
+        },
+        {
+          "const": "calendar-not-found",
+          "description": "The calendar a backend watches does not exist: nothing was watched.",
+          "type": "string"
+        },
+        {
+          "const": "addressbook-not-found",
+          "description": "The addressbook a backend watches does not exist: nothing was\nwatched.",
+          "type": "string"
+        },
+        {
+          "const": "store-version",
+          "description": "The pimdir store is of a version carillon does not read: an\nearlier one is synced until nothing is pending, then moved aside\nfor a new one; a later one asks to upgrade carillon.",
+          "type": "string"
+        },
+        {
+          "const": "store-uncreated",
+          "description": "The pimdir root holds no store yet: its sync engine creates it.",
+          "type": "string"
+        },
+        {
+          "const": "store-foreign",
+          "description": "The pimdir root holds a database another program wrote.",
+          "type": "string"
+        },
+        {
+          "const": "store-corrupt",
+          "description": "The pimdir store's version records disagree.",
+          "type": "string"
+        },
+        {
+          "const": "store-not-current",
+          "description": "The pimdir store holds no schema yet.",
+          "type": "string"
+        },
+        {
+          "const": "store-hash-algo",
+          "description": "The pimdir store names its bodies by a hash carillon does not know.",
+          "type": "string"
+        },
+        {
+          "const": "store-exposed",
+          "description": "Another user can reach the pimdir store, or a link stands where its\nfiles belong.",
+          "type": "string"
+        },
+        {
+          "const": "sync-version",
+          "description": "Another sync engine version wrote the pimdir store's sync state.",
+          "type": "string"
+        },
+        {
+          "const": "store-busy",
+          "description": "Another writer holds the pimdir store's write lock. Retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-owned",
+          "description": "A sync owns the pimdir store: retry once it ends.",
+          "type": "string"
+        },
+        {
+          "const": "store-staging",
+          "description": "A producer is staging a body in the pimdir store: retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-in-flight",
+          "description": "A pimdir store verb is between two of its chunks: retry.",
+          "type": "string"
+        },
+        {
+          "const": "store-reset",
+          "description": "The pimdir store is not the one that answered a queue row's\nhandle, a copy restored since.",
+          "type": "string"
+        },
+        {
+          "const": "source-empty",
+          "description": "The pimdir store was bound to an empty source id, which no row may\nhold.",
+          "type": "string"
+        },
+        {
+          "const": "lock-replaced",
+          "description": "The lock file of the pimdir store was removed or replaced under a\nwrite. Retry.",
+          "type": "string"
+        },
+        {
+          "const": "item-duplicate",
+          "description": "The pimdir collection already holds the item, or has its creation\nqueued.",
+          "type": "string"
+        },
+        {
+          "const": "flag-invalid",
+          "description": "The pimdir store cannot hold the flag.",
+          "type": "string"
+        },
+        {
+          "const": "action-malformed",
+          "description": "The pimdir action's payload is malformed.",
+          "type": "string"
+        },
+        {
+          "const": "conflict-unread",
+          "description": "The pimdir conflict holds a body nobody has read.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported",
+          "description": "A source of the pimdir store does not support the write.",
+          "type": "string"
+        },
+        {
+          "const": "no-performer",
+          "description": "No source of the pimdir store can perform the intent.",
+          "type": "string"
+        },
+        {
+          "const": "ambiguous-performer",
+          "description": "Several sources of the pimdir store can perform the intent and\nnone is chosen.",
+          "type": "string"
+        },
+        {
+          "const": "index-missing",
+          "description": "The pimdir store has no search index yet: its sync engine builds\nit.",
+          "type": "string"
+        },
+        {
+          "const": "index-outdated",
+          "description": "The pimdir search index was built by another version: its sync\nengine rebuilds it.",
+          "type": "string"
+        },
+        {
+          "const": "index-version",
+          "description": "The pimdir search index is of another version or shape.",
+          "type": "string"
+        },
+        {
+          "const": "index-zone-unknown",
+          "description": "The zone the pimdir search index reads floating times in is not\nan IANA zone.",
+          "type": "string"
+        },
+        {
+          "const": "index-fts5-missing",
+          "description": "The SQLite linked lacks what the pimdir search index needs (FTS5,\n3.43 or later).",
+          "type": "string"
+        },
+        {
+          "const": "query-refused",
+          "description": "The pimdir search query is malformed or names an unknown field or\nvalue.",
+          "type": "string"
+        },
+        {
+          "const": "query-unanswerable",
+          "description": "The pimdir search index could not answer an accepted query.",
+          "type": "string"
+        },
+        {
+          "const": "tag-refused",
+          "description": "The pimdir tag names no flag, or adds and removes one flag.",
+          "type": "string"
+        },
+        {
+          "const": "property-invalid",
+          "description": "A pimdir item property is malformed or refused.",
+          "type": "string"
+        },
+        {
+          "const": "account-missing",
+          "description": "No account carries the name `-a` gave.",
+          "type": "string"
+        },
+        {
+          "const": "account-default-missing",
+          "description": "No account is marked default, and `-a` named none.",
+          "type": "string"
+        },
+        {
+          "const": "account-default-several",
+          "description": "Several accounts are marked default, and `-a` named none.",
+          "type": "string"
+        },
+        {
+          "const": "capability-missing",
+          "description": "`-b` named a backend the account has no block for.",
+          "type": "string"
+        },
+        {
+          "const": "backend-not-built",
+          "description": "The account declares a backend this build leaves out, which a\ncommand reached: a build with its cargo feature serves it.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/carillon/v1/carillon-account-check.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "The `account check` output, one entry per account checked.",
+  "properties": {
+    "accounts": {
+      "description": "The accounts checked, in the order checked: the one `-a` names for\na binary running against one account.",
+      "items": {
+        "$ref": "#/$defs/AccountCheck"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+"accounts"
+  ],
+  "title": "AccountCheckOutput",
+  "type": "object"
+}
+exit: Some(0)

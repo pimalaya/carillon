@@ -1,0 +1,3 @@
+"graph.microsoft.com" "GET" "/v1.0/me/mailFolders/M1/messages/delta?$deltatoken=D1"
+"graph.microsoft.com" "GET" "/v1.0/me/mailFolders/M1/messages/delta?%24select=changeKey%2CisRead%2Cflag"
+"graph.microsoft.com" "GET" "/v1.0/me/mailFolders?"

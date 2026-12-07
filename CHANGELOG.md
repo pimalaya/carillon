@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Carillon runs every protocol library of the family on hosts of its own, none of their blocking clients left in the binary. A read looks at a requested shutdown every second on every backend, so Ctrl+C now ends a JMAP, Microsoft Graph or Google request in flight within a second, where it took up to 5 or 60 seconds.
+- Opening a connection, its TLS handshake and each write are bounded at one minute, where a server accepting and never answering held a session, and a Ctrl+C, until TCP gave up.
+- The HTTP backends keep one connection per origin. JMAP follows the origins its session names; an idle connection the server closed is opened again before the next request, a `GET`, `PROPFIND` or `REPORT` lost on a reused connection sent again once, a `POST` never.
+- An href a DAV server returns is asked of the configured server under its path alone, never of the origin it names.
+- A JMAP event stream lost before its head is opened again quietly, as one lost later is.
+- ALPN is offered under native-tls too, as `alpn` says.
+- Error texts read one level per message; codes and exit statuses are unchanged.
+- The TLS features forward to pimalaya-stream alone.
+- The minimum Rust version is 1.92.
+
+### Security
+
+- An `https://` proxy URL is refused: TLS to the proxy is not supported, and taking it as plain HTTP sent its credentials in clear.
+- The first proxy variable set in the environment is the only one read, and an invalid one fails the connection instead of being skipped for the next one or a direct connection.
+- Proxy credentials are percent-decoded, and refused when they could never authenticate. A proxy URL naming its scheme's default port reaches that port.
+
 ## [1.0.0] - 2026-11-26
 
 Carillon 1 is the first stable release: a local watcher firing hooks on what changes in mailboxes, addressbooks and calendars, over IMAP, JMAP, Maildir, CalDAV, CardDAV, Microsoft Graph, the Google APIs and the pimdir store Neverest syncs, alarms of events and tasks included. It shares the configuration and hook shapes of the other Pimalaya CLIs, and prints what it observes as events, `--json` feeding status bars and scripts.

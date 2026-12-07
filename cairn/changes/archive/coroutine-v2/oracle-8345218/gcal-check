@@ -1,0 +1,2 @@
+{"accounts":[{"account":"a","backends":[{"backend":"gcal","code":null,"error":null,"ok":true,"tls":{"cert":"<HOME>/ca.pem","clientCert":null,"crypto":null,"provider":null}}]}]}
+exit: Some(0)

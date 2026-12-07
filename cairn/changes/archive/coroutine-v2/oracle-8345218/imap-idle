@@ -1,0 +1,10 @@
+{"account":"a","backend":"imap","collections":[{"name":"mailbox","value":"INBOX"}],"event":"session-opened","method":"idle"}
+{"account":"a","change":{"domain":"message","flag":"Seen","id":"1","kind":"flag-added"},"collection":{"name":"mailbox","value":"INBOX"},"event":"changed"}
+{"account":"a","change":{"domain":"message","id":"2","kind":"item-added"},"collection":{"name":"mailbox","value":"INBOX"},"event":"changed"}
+{"account":"a","code":null,"error":"<error>","event":"session-lost","sources":"<sources>"}
+{"account":"a","backend":"imap","collections":[{"name":"mailbox","value":"INBOX"}],"event":"session-opened","method":"idle"}
+{"account":"a","change":{"domain":"message","id":"1","kind":"item-removed"},"collection":{"name":"mailbox","value":"INBOX"},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)
+hooks:
+added 2 Hello Alice <alice@example.org>

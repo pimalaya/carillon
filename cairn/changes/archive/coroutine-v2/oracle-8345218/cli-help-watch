@@ -1,0 +1,66 @@
+Watch the accounts, fire their hooks and print every change until a termination signal
+
+Usage: carillon watch [OPTIONS]
+
+Options:
+  -c, --config <PATH>
+          Override the default configuration file path.
+          
+          Paths are shell-expanded, then canonicalized when applicable. Repeat the flag to merge several files: the first one is the base and the next ones are merged on top, which is how a public config and a private one combine.
+
+  -a, --account <NAME>
+          Override the default account.
+          
+          An account name corresponds to an entry in the table at the root level of your TOML configuration file.
+
+  -b, --backend <BACKEND>
+          Force a specific backend.
+          
+          One connection is opened per `watch`, so this picks the block an account declaring several is watched over. `auto`, the default, takes the first configured, in the order IMAP, JMAP, Maildir, CalDAV, CardDAV, Microsoft Graph, Gmail, Google Calendar, Google People, pimdir.
+
+          Possible values:
+          - auto:    First configured block wins (priority: IMAP, JMAP, Maildir, CalDAV, CardDAV, Microsoft Graph, Gmail, Google Calendar, Google People, pimdir)
+          - imap:    Force IMAP; bail when the account has no `imap` block
+          - jmap:    Force JMAP; bail when the account has no `jmap` block
+          - maildir: Force Maildir; bail when the account has no `maildir` block
+          - caldav:  Force CalDAV; bail when the account has no `caldav` block
+          - carddav: Force CardDAV; bail when the account has no `carddav` block
+          - msgraph: Force Microsoft Graph; bail when the account has no `msgraph` block
+          - gmail:   Force Gmail; bail when the account has no `gmail` block
+          - gcal:    Force Google Calendar; bail when the account has no `gcal` block
+          - gpeople: Force Google People; bail when the account has no `gpeople` block
+          - pimdir:  Force pimdir; bail when the account has no `pimdir` block
+          
+          [default: auto]
+
+      --json
+          Enable JSON output.
+          
+          When set, command output (data or errors) is displayed as JSON string.
+
+      --log-level <LEVEL>
+          Filter log output by level.
+          
+          When omitted, the `RUST_LOG` environment variable is consulted (it supports per-target filters, see the `env_logger` documentation). When present, this flag overrides `RUST_LOG` entirely.
+
+          Possible values:
+          - off:   No logging
+          - error: Errors only
+          - warn:  Warnings and errors
+          - info:  Informational messages and above
+          - debug: Debug messages and above
+          - trace: Trace messages and above (most verbose)
+          
+          [alias: --log]
+
+      --log-file <PATH>
+          Append log output to the given file instead of stderr.
+          
+          Useful when interactive prompts (which always write to stderr) would otherwise be intermixed with log lines. The file is opened in append mode and created if it does not exist, readable by its owner alone on Unix; a symbolic link is refused.
+
+  -h, --help
+          Print help (see a summary with '-h')
+
+  -V, --version
+          Print version
+exit: Some(0)

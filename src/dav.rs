@@ -18,9 +18,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    error,
-    io::Write,
-    mem,
+    error, mem,
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -28,50 +27,44 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Error, Result, anyhow, bail};
-use io_http::{
-    client::HttpClientStd, rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic,
-};
+use anyhow::{Context, Error, Result, bail};
+use io_free::io::Io;
+use io_http::{coroutine::Http, rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
 #[cfg(feature = "caldav")]
 use io_webdav::rfc4791::item::{
-    CaldavItemEntry, join_path, list::CaldavItemList, multiget::CaldavItemMultiget,
+    CaldavItemEntry, join_path, list::caldav_item_list, multiget::caldav_item_multiget,
 };
 use io_webdav::rfc4918::{id_from_location, typed::WebdavUnreadableEntry};
 #[cfg(feature = "carddav")]
 use io_webdav::rfc6352::{
     card::{
         CarddavCardEntry,
-        list::{CarddavCardList, CarddavCardListOptions},
-        multiget::CarddavCardMultiget,
+        list::{CarddavCardListOptions, carddav_card_list},
+        multiget::carddav_card_multiget,
     },
     filter::{CarddavFilter, CarddavFilterTest, CarddavPropCond, CarddavPropFilter},
 };
 use io_webdav::{
-    client::WebdavClientStd,
-    coroutine::{WebdavCoroutine, WebdavCoroutineState, WebdavYield},
-    rfc4791::calendar::{SUPPORTED_CALENDAR_COMPONENT_SET, home_set::CaldavCalendarHomeSet},
+    client::WebdavContext,
+    rfc4791::calendar::{SUPPORTED_CALENDAR_COMPONENT_SET, home_set::caldav_calendar_home_set},
     rfc4918::{
-        DAV, GETETAG, WebdavAuth, WebdavMultistatus, WebdavProperty, check_collection_id,
-        collection_path, coroutine::WebdavRedirectYield,
-        follow_redirects::WebdavFollowRedirectsError, propfind::WebdavPropfind,
+        DAV, GETETAG, WebdavMultistatus, WebdavProperty, check_collection_id, collection_path,
+        follow_redirects::{WebdavFollowRedirectsError, WebdavFollowRedirectsOk},
+        propfind::webdav_propfind,
         send::WebdavSendError,
     },
-    rfc5397::current_user_principal::WebdavCurrentUserPrincipal,
-    rfc6352::addressbook::home_set::CarddavAddressbookHomeSet,
+    rfc5397::current_user_principal::webdav_current_user_principal,
+    rfc6352::addressbook::home_set::carddav_addressbook_home_set,
     rfc6578::sync_collection::{
-        WebdavSyncChange, WebdavSyncCollection, WebdavSyncCollectionError,
-        WebdavSyncCollectionOptions, WebdavSyncDelta,
+        WebdavSyncChange, WebdavSyncCollectionError, WebdavSyncCollectionOptions, WebdavSyncDelta,
+        webdav_sync_collection,
     },
 };
 #[cfg(feature = "carddav")]
 use jiff::tz::TimeZone;
 use log::{debug, trace, warn};
 use pimalaya_config::secret::SecretResolver;
-use pimalaya_stream::{
-    retry::Retry,
-    stream::{Stream, TcpConnectOptions, TlsConnectOptions},
-};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 #[cfg(feature = "caldav")]
@@ -87,16 +80,17 @@ use crate::{
     error::ErrorCode,
     event::{ItemSummary, WatchDomain, WatchEvent},
     firing::FiringShared,
-    poll, read,
+    http::HttpHost,
+    net::SILENCE,
+    poll,
 };
+
+/// The HTTP vocabulary token the coroutines run with.
+const IO: Io<Http> = Io::new();
 
 /// How long the watch waits between two reports, unless the config
 /// says otherwise.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
-/// How long a poll may sit in a read before looking at the shutdown flag.
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
-/// Per-read scratch buffer.
-const READ_BUF: usize = 8 * 1024;
 /// How many members one `calendar-multiget` or `addressbook-multiget`
 /// reading what a truncated query left out names.
 const MULTIGET_PAGE: usize = 100;
@@ -153,18 +147,26 @@ pub enum DavHome {
     Addressbooks,
 }
 
-/// Opens a connection to the configured server, resolving its credential
-/// through `resolver`, so a caller opening several backends of one account
-/// spawns each distinct credential command once.
+/// The connections of one DAV session, over carillon's HTTP host, its
+/// context what every request carries: the base URL, the credential and
+/// the `User-Agent`.
+pub type DavClient = HttpHost<WebdavContext>;
+
+/// Opens the connections to the configured server, resolving its
+/// credential through `resolver`, so a caller opening several backends of
+/// one account spawns each distinct credential command once.
 ///
-/// The stream carries a read deadline and hands back the failures that
-/// only mean "not ready yet", so a request is woken up every second to
-/// look at the shutdown flag, and fails once the server sent nothing for
-/// [`read::SILENCE`], rather than holding the thread until TCP gives up.
+/// Nothing is sent yet. Each read looks at `shutdown` every second, and a
+/// request fails once the server sent nothing for [`SILENCE`], rather
+/// than holding the thread until TCP gives up.
 ///
-/// A pinned home set is what the connection opens on, `server` left
+/// A pinned home set is what the connections open on, `server` left
 /// unread.
-pub fn open(config: DavServer<'_>, resolver: &mut SecretResolver) -> Result<WebdavClientStd> {
+pub fn open(
+    config: DavServer<'_>,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<DavClient> {
     let url = match (config.home, config.server) {
         (Some(home), _) => home.clone(),
         (None, Some(server)) => {
@@ -172,47 +174,37 @@ pub fn open(config: DavServer<'_>, resolver: &mut SecretResolver) -> Result<Webd
         }
         (None, None) => bail!("A DAV backend needs `server`, or `home` to pin its home set"),
     };
-    let host = url
-        .host_str()
-        .ok_or_else(|| anyhow!("DAV server URL `{url}` has no host"))?
-        .to_string();
+
+    if url.host_str().is_none() {
+        bail!("DAV server URL `{url}` has no host");
+    }
+
+    if !matches!(url.scheme(), "http" | "https") {
+        let scheme = url.scheme();
+        bail!("Unsupported DAV scheme `{scheme}`, expected http or https");
+    }
 
     let alpn = match config.alpn {
         Some(alpn) => alpn.to_vec(),
-        None => HttpClientStd::default_alpn(),
+        None => vec![String::from("http/1.1")],
     };
-    let tls = config.tls.clone().into_tls(alpn);
+    let tls = config.tls.clone().into_tls(alpn.clone());
     let proxy = ProxyConfig::resolve(config.proxy.cloned(), resolver)?;
+    let http_auth = auth(config.auth, resolver)?;
 
-    let stream = match url.scheme() {
-        "http" => {
-            let port = url.port().unwrap_or(80);
-            let opts = TcpConnectOptions {
-                proxy,
-                retry: Retry::Never,
-            };
-            Stream::connect_tcp(&host, port, opts)?
-        }
-        "https" => {
-            let port = url.port().unwrap_or(443);
-            let opts = TlsConnectOptions {
-                tls,
-                proxy,
-                retry: Retry::Never,
-            };
-            Stream::connect_tls(&host, port, opts)?
-        }
-        scheme => bail!("Unsupported DAV scheme `{scheme}`, expected http or https"),
-    };
-
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-
-    debug!("opened dav connection");
+    debug!("opened dav client");
     trace!("server: {url}");
 
-    let auth = auth(config.auth, resolver)?;
+    let context = WebdavContext::new(url, http_auth);
 
-    Ok(WebdavClientStd::new(stream, auth, url))
+    Ok(HttpHost::new(
+        tls,
+        proxy,
+        alpn,
+        shutdown.clone(),
+        Some(SILENCE),
+        context,
+    ))
 }
 
 /// Watches the configured collection until `shutdown` is set, calling
@@ -263,7 +255,7 @@ fn watch_collection(
     } = target;
     let addressbook = matches!(kind, DavKind::Addressbook);
     check(kind.home(), collection)?;
-    let mut client = open(config, &mut SecretResolver::new())?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
     let collection = locate(&mut client, config.home, kind.home(), collection, shutdown)?;
     let interval = interval.unwrap_or(POLL_INTERVAL);
     let mut watched = Watched::open(&mut client, collection, kind, shutdown)?;
@@ -300,7 +292,7 @@ fn watch_collection(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new()),
+            || open(config, &mut SecretResolver::new(), shutdown),
             |client| watched.round(client, shutdown, &mut report),
         )?;
 
@@ -334,7 +326,7 @@ fn watch_collection(
 /// [`MULTIGET_PAGE`] at a time.
 #[cfg(feature = "caldav")]
 fn read_alarms(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     watched: &Watched,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<AlarmBook> {
@@ -396,7 +388,7 @@ fn read_alarms(
 /// and forgets the ones it reported removed.
 #[cfg(feature = "caldav")]
 fn refresh_alarms(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     shared: &FiringShared,
     moved: &BTreeMap<String, bool>,
@@ -444,7 +436,7 @@ fn refresh_alarms(
 /// read by `addressbook-multiget`, [`MULTIGET_PAGE`] at a time.
 #[cfg(feature = "carddav")]
 fn read_birthdays(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     watched: &Watched,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<BirthdayBook> {
@@ -507,7 +499,7 @@ fn read_birthdays(
 /// forgets the ones it reported removed.
 #[cfg(feature = "carddav")]
 fn refresh_birthdays(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     shared: &FiringShared,
     moved: &BTreeMap<String, bool>,
@@ -548,7 +540,7 @@ fn refresh_birthdays(
 /// truncated it.
 #[cfg(feature = "carddav")]
 fn card_query(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     filter: CarddavFilter,
     shutdown: &Arc<AtomicBool>,
@@ -557,15 +549,17 @@ fn card_query(
         filter,
         limit: None,
     };
-    let mut coroutine = CarddavCardList::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = carddav_card_list(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         collection,
         &options,
     );
 
-    let listing = pump(client, &mut coroutine, shutdown)?;
+    let listing = pump(client, coroutine, shutdown)?;
 
     skip_unreadable(&listing.unreadable);
     Ok((listing.cards.into_iter().collect(), listing.truncated))
@@ -575,20 +569,22 @@ fn card_query(
 /// bodies (RFC 6352 §8.7).
 #[cfg(feature = "carddav")]
 fn card_multiget(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     names: &[&str],
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Vec<CarddavCardEntry>> {
-    let mut coroutine = CarddavCardMultiget::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = carddav_card_multiget(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         collection,
         names,
     );
 
-    let found = pump(client, &mut coroutine, shutdown)?;
+    let found = pump(client, coroutine, shutdown)?;
     skip_unreadable(&found.unreadable);
     Ok(found.cards)
 }
@@ -605,20 +601,22 @@ fn resource(href: &str) -> String {
 /// it.
 #[cfg(feature = "caldav")]
 fn query(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     filter: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<(Vec<CaldavItemEntry>, bool)> {
-    let mut coroutine = CaldavItemList::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = caldav_item_list(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         collection,
         filter,
     );
 
-    let listing = pump(client, &mut coroutine, shutdown)?;
+    let listing = pump(client, coroutine, shutdown)?;
 
     skip_unreadable(&listing.unreadable);
     Ok((listing.items.into_iter().collect(), listing.truncated))
@@ -628,20 +626,22 @@ fn query(
 /// bodies (RFC 4791 §7.9).
 #[cfg(feature = "caldav")]
 fn multiget(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     names: &[&str],
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Vec<CaldavItemEntry>> {
-    let mut coroutine = CaldavItemMultiget::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = caldav_item_multiget(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         collection,
         names,
     );
 
-    let found = pump(client, &mut coroutine, shutdown)?;
+    let found = pump(client, coroutine, shutdown)?;
     skip_unreadable(&found.unreadable);
     Ok(found.items)
 }
@@ -678,7 +678,7 @@ impl Watched {
     /// Asks the collection what it holds, then arms on it: a server
     /// answering 404 to either fails coded as the collection missing.
     fn open(
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         collection: String,
         kind: DavKind,
         shutdown: &Arc<AtomicBool>,
@@ -695,7 +695,7 @@ impl Watched {
     /// is a change against, learning on the way whether the server has
     /// `sync-collection` at all.
     fn arm(
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         collection: String,
         domains: Domains,
         shutdown: &Arc<AtomicBool>,
@@ -729,7 +729,7 @@ impl Watched {
     /// last report it completed, and can simply be run again.
     fn round(
         &mut self,
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         shutdown: &Arc<AtomicBool>,
         on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
     ) -> Result<()> {
@@ -788,11 +788,7 @@ impl Watched {
     ///
     /// The token it ends on is only kept once the enumeration answered,
     /// so a failure leaves the one the picture was taken at.
-    fn snapshot(
-        &mut self,
-        client: &mut WebdavClientStd,
-        shutdown: &Arc<AtomicBool>,
-    ) -> Result<Snapshot> {
+    fn snapshot(&mut self, client: &mut DavClient, shutdown: &Arc<AtomicBool>) -> Result<Snapshot> {
         if self.listing {
             return list(client, &self.collection, shutdown).map(Snapshot::from);
         }
@@ -843,7 +839,7 @@ impl Watched {
     /// than one request per member.
     fn rebase(
         &mut self,
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         snapshot: Snapshot,
         shutdown: &Arc<AtomicBool>,
     ) -> Result<Vec<WatchEvent>> {
@@ -959,7 +955,7 @@ impl Domains {
     /// which RFC 4791 §10.1 allows, is taken for the one domain the hooks
     /// name, or for an event when they name both.
     fn resolve(
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         collection: &str,
         kind: DavKind,
         shutdown: &Arc<AtomicBool>,
@@ -1011,7 +1007,7 @@ impl Domains {
     /// the collection when one read is not enough to answer for all.
     fn of(
         &self,
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         href: &str,
         shutdown: &Arc<AtomicBool>,
     ) -> Option<WatchDomain> {
@@ -1041,7 +1037,7 @@ impl Domains {
 
 /// Reads a delta against what the watch knows, and reports what moved.
 fn reconcile(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     known: &mut Known,
     domains: &Domains,
     delta: WebdavSyncDelta,
@@ -1105,7 +1101,7 @@ fn reconcile(
 /// An empty answer is a server not carrying the property, not a calendar
 /// holding nothing.
 fn components(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Vec<WatchDomain>> {
@@ -1147,7 +1143,7 @@ fn components(
 /// Reads the content type of every member of the collection, keyed by
 /// href.
 fn content_types(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<BTreeMap<String, String>> {
@@ -1163,13 +1159,15 @@ fn content_types(
         .collect())
 }
 
-/// Reads the content type of one member.
+/// Reads the content type of one member, asked of the configured server
+/// under the path of its href ([`href_path`]).
 fn content_type(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     href: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Option<String>> {
-    let multistatus = propfind(client, href, 0, &[GETCONTENTTYPE], shutdown)?;
+    let path = href_path(href);
+    let multistatus = propfind(client, &path, 0, &[GETCONTENTTYPE], shutdown)?;
 
     Ok(multistatus
         .responses
@@ -1195,44 +1193,65 @@ fn component(content_type: Option<&str>) -> Option<WatchDomain> {
     }
 }
 
+/// The path, and query, of an href a server returned, an absolute one
+/// stripped of its origin.
+///
+/// io-webdav resolves a path against the base URL, so an absolute href
+/// naming another origin, or `http://` behind a proxy ending TLS, would
+/// send the credential there: what a server names is always asked of the
+/// configured one.
+fn href_path(href: &str) -> String {
+    match Url::parse(href) {
+        Ok(url) => match url.query() {
+            Some(query) => format!("{}?{query}", url.path()),
+            None => url.path().to_owned(),
+        },
+        Err(_) => href.to_owned(),
+    }
+}
+
 /// Runs one PROPFIND over the open connection.
 fn propfind(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     path: &str,
     depth: u8,
     props: &[WebdavProperty],
     shutdown: &Arc<AtomicBool>,
 ) -> Result<WebdavMultistatus> {
-    let mut coroutine = WebdavPropfind::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = webdav_propfind::<WebdavMultistatus, _>(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         path,
         depth,
         props,
     );
 
-    pump(client, &mut coroutine, shutdown)
+    pump(client, coroutine, shutdown)
 }
 
 /// Runs one `sync-collection` report over the open connection.
 fn sync(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     token: Option<&str>,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<WebdavSyncDelta> {
-    let mut coroutine = WebdavSyncCollection::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = webdav_sync_collection(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         collection,
         token,
         &[GETETAG],
         WebdavSyncCollectionOptions::default(),
     );
 
-    let delta = pump(client, &mut coroutine, shutdown)?;
+    let delta = pump(client, coroutine, shutdown)?;
     trace!("dav sync delta: {delta:?}");
 
     Ok(delta)
@@ -1241,21 +1260,23 @@ fn sync(
 /// Lists every member of the collection with its etag through a
 /// `PROPFIND`, what a server with no `sync-collection` offers instead.
 fn list(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     collection: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<WebdavSyncDelta> {
-    let mut coroutine = WebdavSyncCollection::new(
-        &client.base_url,
-        client.auth(),
-        &client.user_agent,
+    let context = client.context.clone();
+    let coroutine = webdav_sync_collection(
+        IO,
+        &context.base_url,
+        context.http_auth.as_ref(),
+        &context.user_agent,
         collection,
         None,
         &[GETETAG],
         WebdavSyncCollectionOptions { fallback: true },
     );
 
-    let delta = pump(client, &mut coroutine, shutdown)?;
+    let delta = pump(client, coroutine, shutdown)?;
     trace!("dav listing: {delta:?}");
 
     if delta.truncated {
@@ -1270,46 +1291,52 @@ fn list(
     Ok(delta)
 }
 
-/// Pumps one coroutine over the client's stream, checking the shutdown
-/// flag between reads.
-fn pump<C, T, E>(
-    client: &mut WebdavClientStd,
-    coroutine: &mut C,
-    shutdown: &Arc<AtomicBool>,
+/// Runs one coroutine over the session's connections, its reads looking
+/// at the shutdown flag each second.
+///
+/// A failure once a shutdown was requested is the shutdown, and one the
+/// server's silence caused says so above it.
+fn pump<T, E>(
+    client: &mut DavClient,
+    coroutine: impl Future<Output = Result<T, E>>,
+    shutdown: &AtomicBool,
 ) -> Result<T>
 where
-    C: WebdavCoroutine<Yield = WebdavYield, Return = Result<T, E>>,
     E: error::Error + Send + Sync + 'static,
 {
-    let mut buf = [0u8; READ_BUF];
-    let mut arg: Option<Vec<u8>> = None;
+    let coroutine = pin!(coroutine);
 
-    loop {
-        match coroutine.resume(arg.take().as_deref()) {
-            WebdavCoroutineState::Yielded(WebdavYield::WantsRead) => {
-                arg = Some(read::bytes(&mut client.stream, &mut buf, shutdown)?);
+    match client.pump(coroutine) {
+        Ok(value) => Ok(value),
+        Err(_) if shutdown.load(Ordering::SeqCst) => bail!("Shutting down"),
+        Err(err) => {
+            let err = Error::new(err);
+
+            match client.silent() {
+                Some(silent) => Err(err.context(silent)),
+                None => Err(err),
             }
-            WebdavCoroutineState::Yielded(WebdavYield::WantsWrite(bytes)) => {
-                client.stream.write_all(&bytes).context("write failed")?;
-            }
-            WebdavCoroutineState::Complete(Ok(value)) => return Ok(value),
-            WebdavCoroutineState::Complete(Err(err)) => return Err(err.into()),
         }
     }
 }
 
-/// Builds the credential presented on every request, resolving it through
-/// `resolver` rather than spawning its command again.
-pub fn auth(config: &DavAuthConfig, resolver: &mut SecretResolver) -> Result<WebdavAuth> {
+/// Builds the `Authorization` value presented on every request, resolving
+/// the credential through `resolver` rather than spawning its command
+/// again.
+pub fn auth(config: &DavAuthConfig, resolver: &mut SecretResolver) -> Result<Option<SecretString>> {
     Ok(match config {
-        DavAuthConfig::None => WebdavAuth::None,
-        DavAuthConfig::Basic { username, password } => WebdavAuth::Basic(HttpAuthBasic {
-            username: username.clone(),
-            password: resolver.resolve(password.clone())?,
-        }),
+        DavAuthConfig::None => None,
+        DavAuthConfig::Basic { username, password } => {
+            let basic = HttpAuthBasic {
+                username: username.clone(),
+                password: resolver.resolve(password.clone())?,
+            };
+            Some(basic.to_authorization().into())
+        }
         DavAuthConfig::Bearer { token } => {
             let token = resolver.resolve(token.clone())?;
-            WebdavAuth::Bearer(HttpAuthBearer::new(token.expose_secret()))
+            let bearer = HttpAuthBearer::new(token.expose_secret());
+            Some(bearer.to_authorization().into())
         }
     })
 }
@@ -1349,7 +1376,7 @@ fn probe_collection(
     resolver: &mut SecretResolver,
 ) -> Result<()> {
     check(home, collection)?;
-    let mut client = open(config, resolver)?;
+    let mut client = open(config, resolver, shutdown)?;
     let collection = locate(&mut client, config.home, home, collection, shutdown)?;
 
     let result = match sync(&mut client, &collection, None, shutdown) {
@@ -1411,14 +1438,14 @@ fn named(home: DavHome) -> (WatchDomain, &'static str) {
 /// relative path is read under the path of the URL the connection opened
 /// on, the pinned home set when there is one.
 fn locate(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     pinned: Option<&Url>,
     home: DavHome,
     collection: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<String> {
     if collection.starts_with('/') || collection.trim_matches('/').contains('/') {
-        return Ok(under(&client.base_url, collection));
+        return Ok(under(&client.context.base_url, collection));
     }
 
     if let Some(pinned) = pinned {
@@ -1433,13 +1460,13 @@ fn locate(
         }
         Ok(None) => {
             debug!("dav server names no home set, reading `{collection}` under its path");
-            Ok(under(&client.base_url, collection))
+            Ok(under(&client.context.base_url, collection))
         }
         Err(err) => {
             debug!(
                 "cannot discover the dav home set, reading `{collection}` under the server path: {err:#}"
             );
-            Ok(under(&client.base_url, collection))
+            Ok(under(&client.context.base_url, collection))
         }
     }
 }
@@ -1457,13 +1484,17 @@ fn under(base: &Url, id: &str) -> String {
 ///
 /// `None` is a server that answered without naming one.
 fn home_set(
-    client: &mut WebdavClientStd,
+    client: &mut DavClient,
     home: DavHome,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<Option<Url>> {
-    let mut principal =
-        WebdavCurrentUserPrincipal::new(&client.base_url, client.auth(), &client.user_agent);
-    let Some(principal) = pump_redirect(client, &mut principal, shutdown)? else {
+    let context = client.context.clone();
+    let base_url = &context.base_url;
+    let http_auth = context.http_auth.as_ref();
+    let user_agent = &context.user_agent;
+
+    let principal = webdav_current_user_principal(IO, base_url, http_auth, user_agent);
+    let Some(principal) = discover(client, principal, shutdown)? else {
         return Ok(None);
     };
 
@@ -1472,58 +1503,42 @@ fn home_set(
 
     match home {
         DavHome::Calendars => {
-            let mut coroutine = CaldavCalendarHomeSet::new(
-                &client.base_url,
-                client.auth(),
-                &client.user_agent,
-                &path,
-            );
-            pump_redirect(client, &mut coroutine, shutdown)
+            let set = caldav_calendar_home_set(IO, base_url, http_auth, user_agent, &path);
+            discover(client, set, shutdown)
         }
         DavHome::Addressbooks => {
-            let mut coroutine = CarddavAddressbookHomeSet::new(
-                &client.base_url,
-                client.auth(),
-                &client.user_agent,
-                &path,
-            );
-            pump_redirect(client, &mut coroutine, shutdown)
+            let set = carddav_addressbook_home_set(IO, base_url, http_auth, user_agent, &path);
+            discover(client, set, shutdown)
         }
     }
 }
 
-/// Pumps one discovery coroutine over the client's stream, checking the
-/// shutdown flag between reads.
+/// Runs one discovery coroutine over the session's connections.
 ///
-/// A redirect is not followed: the stream is one connection, so the
+/// A redirect is not followed: the coroutine proposes to stop, and the
 /// server it points at is what `server` should name instead.
-fn pump_redirect<C>(
-    client: &mut WebdavClientStd,
-    coroutine: &mut C,
-    shutdown: &Arc<AtomicBool>,
-) -> Result<Option<Url>>
-where
-    C: WebdavCoroutine<
-            Yield = WebdavRedirectYield,
-            Return = Result<Option<Url>, WebdavFollowRedirectsError>,
-        >,
-{
-    let mut buf = [0u8; READ_BUF];
-    let mut arg: Option<Vec<u8>> = None;
+fn discover(
+    client: &mut DavClient,
+    coroutine: impl Future<
+        Output = Result<WebdavFollowRedirectsOk<Option<Url>>, WebdavFollowRedirectsError>,
+    >,
+    shutdown: &AtomicBool,
+) -> Result<Option<Url>> {
+    let coroutine = pin!(coroutine);
 
-    loop {
-        match coroutine.resume(arg.take().as_deref()) {
-            WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRead) => {
-                arg = Some(read::bytes(&mut client.stream, &mut buf, shutdown)?);
+    match client.pump(coroutine) {
+        Ok(found) => Ok(found.body),
+        Err(WebdavFollowRedirectsError::UnexpectedRedirect(url)) => {
+            bail!("DAV server redirected discovery to {url}")
+        }
+        Err(_) if shutdown.load(Ordering::SeqCst) => bail!("Shutting down"),
+        Err(err) => {
+            let err = Error::new(err);
+
+            match client.silent() {
+                Some(silent) => Err(err.context(silent)),
+                None => Err(err),
             }
-            WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsWrite(bytes)) => {
-                client.stream.write_all(&bytes).context("write failed")?;
-            }
-            WebdavCoroutineState::Yielded(WebdavRedirectYield::WantsRedirect { url, .. }) => {
-                bail!("DAV server redirected discovery to {url}");
-            }
-            WebdavCoroutineState::Complete(Ok(url)) => return Ok(url),
-            WebdavCoroutineState::Complete(Err(err)) => return Err(err.into()),
         }
     }
 }
@@ -2059,12 +2074,21 @@ mod tests {
         }
     }
 
-    fn client(addr: &str) -> WebdavClientStd {
-        let stream = std::net::TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
-        let url = Url::parse(&format!("http://{addr}/")).unwrap();
+    fn client(addr: &str) -> DavClient {
+        let server = format!("http://{addr}/");
+        let tls = crate::config::tls::TlsConfig::default();
+        let auth = DavAuthConfig::None;
+        let config = DavServer {
+            server: Some(&server),
+            home: None,
+            tls: &tls,
+            alpn: None,
+            proxy: None,
+            auth: &auth,
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
 
-        WebdavClientStd::new(stream, WebdavAuth::None, url)
+        open(config, &mut SecretResolver::new(), &shutdown).unwrap()
     }
 
     /// The id a listing of the account gives is what a configuration
@@ -2156,7 +2180,7 @@ mod tests {
     /// reported, as the watch does, returning the events.
     #[cfg(feature = "caldav")]
     fn follow(
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         watched: &mut Watched,
         alarms: &FiringShared,
         shutdown: &Arc<AtomicBool>,
@@ -2309,7 +2333,7 @@ mod tests {
     /// The addressbook of the scripted server, watched with its dates read.
     #[cfg(feature = "carddav")]
     fn watched_book(
-        client: &mut WebdavClientStd,
+        client: &mut DavClient,
         firings: &FiringShared,
         shutdown: &Arc<AtomicBool>,
     ) -> Watched {
@@ -2455,7 +2479,7 @@ mod tests {
             sent.send(listed).unwrap();
         });
 
-        let err = got.recv_timeout(read::SILENCE * 5).unwrap().unwrap_err();
+        let err = got.recv_timeout(SILENCE * 5).unwrap().unwrap_err();
         assert!(format!("{err:#}").contains("sent nothing"), "{err:#}");
     }
 
@@ -2629,5 +2653,21 @@ mod tests {
                 .all(|request| request.contains("/cal/alice/work")),
             "{seen:?}"
         );
+    }
+
+    /// A member href naming another origin is asked of the configured
+    /// server, under its path, never of the origin it names.
+    #[test]
+    fn an_href_on_another_origin_is_asked_of_the_server() {
+        let seen: fake::Seen = Default::default();
+        let addr = fake::start(Default::default(), seen.clone());
+        let mut client = client(&addr);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let href = "http://127.0.0.1:1/cal/alice/work/a.ics";
+
+        let _ = content_type(&mut client, href, &shutdown);
+
+        let seen = seen.lock().unwrap();
+        assert_eq!(vec![String::from("PROPFIND /cal/alice/work/a.ics")], *seen);
     }
 }

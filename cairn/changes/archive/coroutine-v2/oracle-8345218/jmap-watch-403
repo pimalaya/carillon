@@ -1,0 +1,3 @@
+{"account":"a","code":"permission-denied","error":"<error>","event":"session-lost","sources":"<none>"}
+{"stoppedBy":"signal"}
+exit: Some(0)

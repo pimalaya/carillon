@@ -29,14 +29,14 @@ use std::{
 };
 
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Client, Oauth20ClientStd},
     rfc6749::client_credentials::*,
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::tls::Tls;
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -270,9 +270,8 @@ pub fn google_token(scopes: &[&str]) -> String {
     let signer = Oauth20JwtBearerKey::from_pkcs8_pem(&key.private_key)
         .expect("the service account key holds a PKCS#8 private key");
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a URL");
-    let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+    let host = NetHost::new(Tls::default(), Proxy::default());
+    let mut client = Oauth20ClientStd::new(host, token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -284,7 +283,7 @@ pub fn google_token(scopes: &[&str]) -> String {
         ..Default::default()
     };
     let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
     let params = Oauth20JwtBearerGrantRequestParams {
         assertion,
@@ -292,7 +291,7 @@ pub fn google_token(scopes: &[&str]) -> String {
     };
 
     match client
-        .request_jwt_bearer_grant(params)
+        .jwt_bearer_grant_request(params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),
@@ -322,8 +321,8 @@ pub fn msgraph_token() -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()
         .expect("the token URI is a URL");
-    let mut client = Oauth20ClientStd::connect(token_uri, &Tls::default(), client_id.as_str())
-        .expect("connect to the token endpoint");
+    let host = NetHost::new(Tls::default(), Proxy::default());
+    let mut client = Oauth20ClientStd::new(host, token_uri, client_id.as_str());
     client.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
 
     let params = Oauth20ClientCredentialsRequestParams {
@@ -331,7 +330,7 @@ pub fn msgraph_token() -> String {
     };
 
     match client
-        .request_client_credentials(params)
+        .client_credentials_request(params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),

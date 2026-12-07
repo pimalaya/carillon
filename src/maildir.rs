@@ -12,6 +12,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,13 +21,21 @@ use std::{
 };
 
 use anyhow::{Context, Error, Result};
+use io_free::{
+    buffer::ReadBufferNone,
+    fs::Fs,
+    pump::{Pump, PumpState},
+};
 use io_maildir::{
     client::{MaildirClient, MaildirClientError},
+    entry::MaildirUnique,
     flag::{MaildirFlag, MaildirFlags},
-    maildir::Maildir,
-    path::MaildirPath,
+    maildir::{Maildir, SEPARATOR, load::MaildirLoadError},
+    path::MaildirFsPath,
+    store::MaildirStore,
 };
 use log::{debug, trace};
+use pimalaya_stream::fs::FsHost;
 
 use crate::{
     config::maildir::MaildirConfig,
@@ -54,11 +63,11 @@ pub fn watch(
     on_open: impl FnOnce(),
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
-    let client = MaildirClient::new(config.root.clone());
-    let maildir = resolve(&client, collection)?;
+    let mut host = MaildirHost::new(config.root.clone());
+    let maildir = resolve(&mut host, collection)?;
     let interval = interval.unwrap_or(POLL_INTERVAL);
 
-    let mut seen = list(&client, &maildir)?;
+    let mut seen = list(&mut host, &maildir)?;
     debug!("watching maildir with {} entries", seen.len());
     on_open();
 
@@ -67,7 +76,7 @@ pub fn watch(
             break;
         }
 
-        let current = match list(&client, &maildir) {
+        let current = match list(&mut host, &maildir) {
             Ok(current) => current,
             // NOTE: a transient read failure (a rename mid-listing, a
             // mount hiccup) must not end the watch, the next poll
@@ -91,16 +100,70 @@ pub fn watch(
 /// Opens `collection` under the configured root and lists it once, as a
 /// watch does before its first wait, for `account check`.
 pub fn probe(config: &MaildirConfig, collection: &str) -> Result<()> {
-    let client = MaildirClient::new(config.root.clone());
-    let maildir = resolve(&client, collection)?;
-    list(&client, &maildir)?;
+    let mut host = MaildirHost::new(config.root.clone());
+    let maildir = resolve(&mut host, collection)?;
+    list(&mut host, &maildir)?;
     Ok(())
 }
 
+/// The filesystem of one Maildir store over carillon's own host:
+/// pimalaya-stream's [`FsHost`] answering io-maildir's requests.
+struct MaildirHost {
+    store: MaildirStore,
+    fs: FsHost,
+}
+
+impl MaildirHost {
+    /// A host over the store rooted at `root`, in fs layout.
+    ///
+    /// The info separator is the colon, and `;` on Windows, whose
+    /// filesystems reserve the colon.
+    fn new(root: impl Into<MaildirFsPath>) -> Self {
+        let separator = if cfg!(windows) { ';' } else { SEPARATOR };
+
+        Self {
+            store: MaildirStore {
+                root: root.into(),
+                maildirpp: false,
+                separator,
+            },
+            fs: FsHost::new(),
+        }
+    }
+}
+
+impl MaildirClient for MaildirHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MaildirClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        MaildirClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Fs, _, _>::new(coroutine, ReadBufferNone::default());
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => self.fs.answer(request, answer),
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        Ok(output?)
+    }
+
+    fn store(&self) -> &MaildirStore {
+        &self.store
+    }
+
+    fn unique(&mut self) -> MaildirUnique {
+        MaildirUnique::draw()
+    }
+}
+
 /// Lists the mailbox as message id to flag names.
-fn list(client: &MaildirClient, maildir: &Maildir) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let entries = client
-        .list_entries(maildir.clone())
+fn list(host: &mut MaildirHost, maildir: &Maildir) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let entries = host
+        .entry_list(maildir)
         .context("cannot list maildir entries")?;
 
     let listed = entries
@@ -165,21 +228,21 @@ fn diff(
 
 /// Resolves the watched mailbox through the store, so the layout and the
 /// validation are io-maildir's rather than a hand-joined path.
-fn resolve(client: &MaildirClient, collection: &str) -> Result<Maildir> {
+fn resolve(host: &mut MaildirHost, collection: &str) -> Result<Maildir> {
     // NOTE: the empty path is the store root, which is the mailbox a
     // flat Maildir holds; `.` is how a config says so readably.
     let name = match collection {
-        "." | "INBOX" => MaildirPath::default(),
-        collection => MaildirPath::from(collection),
+        "." | "INBOX" => "",
+        collection => collection,
     };
 
-    // NOTE: resolving through the client applies the store's layout
-    // (dot-prefixed flat names under Maildir++, nested directories
-    // otherwise) and turns a wrong name into an error rather than a
-    // listing that stays empty forever.
-    match client.load_maildir(name) {
+    // NOTE: resolving through io-maildir's `maildir_load` applies the
+    // store's layout (dot-prefixed flat names under Maildir++, nested
+    // directories otherwise) and turns a wrong name into an error rather
+    // than a listing that stays empty forever.
+    match host.maildir_load(name) {
         Ok(maildir) => Ok(maildir),
-        Err(err @ MaildirClientError::NotDir(_)) => {
+        Err(err @ MaildirClientError::MaildirLoad(MaildirLoadError::NotDir(_))) => {
             let err = Error::new(err).context(format!("Cannot find maildir `{collection}`"));
             Err(error::not_found_from(WatchDomain::Message, err))
         }
@@ -292,20 +355,20 @@ mod tests {
         entry(root.path(), "new", "1700000000.a.host");
         entry(&root.path().join("Archive"), "cur", "1700000001.b.host:2,S");
 
-        let client = MaildirClient::new(root.path().to_path_buf());
+        let mut host = MaildirHost::new(root.path().to_path_buf());
 
-        let inbox = resolve(&client, "INBOX").expect("inbox resolves");
-        let listed = list(&client, &inbox).expect("inbox lists");
+        let inbox = resolve(&mut host, "INBOX").expect("inbox resolves");
+        let listed = list(&mut host, &inbox).expect("inbox lists");
         assert_eq!(vec!["1700000000.a.host"], listed.keys().collect::<Vec<_>>());
 
-        let archive = resolve(&client, "Archive").expect("subfolder resolves");
-        let listed = list(&client, &archive).expect("subfolder lists");
+        let archive = resolve(&mut host, "Archive").expect("subfolder resolves");
+        let listed = list(&mut host, &archive).expect("subfolder lists");
         assert_eq!(
             vec![&BTreeSet::from([String::from("Seen")])],
             listed.values().collect::<Vec<_>>(),
         );
 
-        let err = resolve(&client, "Nope").expect_err("unknown mailbox fails");
+        let err = resolve(&mut host, "Nope").expect_err("unknown mailbox fails");
         assert!(format!("{err:#}").contains("Nope"), "got {err:#}");
         let code = crate::error::code(&err);
         assert_eq!(Some(ErrorCode::MailboxNotFound), code, "got {err:#}");
@@ -321,9 +384,9 @@ mod tests {
         maildir(root.path());
         entry(root.path(), "new", "1700000000.a.host");
 
-        let client = MaildirClient::new(root.path().to_path_buf());
-        let maildir = resolve(&client, ".").expect("root resolves");
-        let before = list(&client, &maildir).expect("first listing");
+        let mut host = MaildirHost::new(root.path().to_path_buf());
+        let maildir = resolve(&mut host, ".").expect("root resolves");
+        let before = list(&mut host, &maildir).expect("first listing");
 
         fs::rename(
             root.path().join("new").join("1700000000.a.host"),
@@ -331,7 +394,7 @@ mod tests {
         )
         .expect("mark as read");
 
-        let after = list(&client, &maildir).expect("second listing");
+        let after = list(&mut host, &maildir).expect("second listing");
         let events = diff(&before, &after);
 
         assert_eq!(

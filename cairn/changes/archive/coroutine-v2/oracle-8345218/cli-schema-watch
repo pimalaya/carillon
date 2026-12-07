@@ -1,0 +1,29 @@
+{
+  "$defs": {
+    "WatchStop": {
+      "description": "What stopped a watch.",
+      "oneOf": [
+        {
+          "const": "signal",
+          "description": "A termination signal: SIGINT (Ctrl+C), SIGTERM or SIGHUP.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$id": "https://pimalaya.org/schemas/carillon/v1/carillon-watch.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "What `watch` prints once it stopped.",
+  "properties": {
+    "stoppedBy": {
+      "$ref": "#/$defs/WatchStop",
+      "description": "What stopped the watch."
+    }
+  },
+  "required": [
+"stoppedBy"
+  ],
+  "title": "WatchOutput",
+  "type": "object"
+}
+exit: Some(0)

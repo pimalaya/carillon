@@ -171,6 +171,7 @@ dependencies = [
  "clap",
  "ical-rs",
  "idna_adapter",
+ "io-free",
  "io-gcal",
  "io-gmail",
  "io-gpeople",
@@ -190,6 +191,7 @@ dependencies = [
  "pimalaya-cli",
  "pimalaya-config",
  "pimalaya-stream",
+ "rand",
  "rusqlite",
  "schemars",
  "secrecy",
@@ -575,7 +577,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -836,7 +838,6 @@ dependencies = [
  "bounded-static",
  "bounded-static-derive",
  "chrono",
- "rand",
  "thiserror",
 ]
 
@@ -851,131 +852,126 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#840cad1d32474b0dc03031ea3513a40468492d3c"
+
+[[package]]
 name = "io-gcal"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "30688344ee65594f121140f1ad8a7892c597c2fa5c3372f5c2a79443c7a5e83e"
+source = "git+https://github.com/pimalaya/io-gcal?branch=coroutine-v2#9cce0c7f78050e476545eb91ccb1910b57e001db"
 dependencies = [
- "anyhow",
+ "io-free",
  "io-http",
  "log",
  "pimalaya-stream",
+ "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-gmail"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd99f4990ab48e66b72baf82cf8eb3662b12281e24c6d87bbe90a9135fc6f552"
+source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#5884502101eea16173b01952f31cf3b92e0ca51f"
 dependencies = [
- "anyhow",
  "base64-codec",
+ "io-free",
  "io-http",
  "log",
  "pimalaya-stream",
+ "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-gpeople"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b61914d69297a5e7d85bcb9e326d2aeed9d681de0ddd83342ea4c84cebfb6142"
+source = "git+https://github.com/pimalaya/io-gpeople?branch=coroutine-v2#2e46261cc5dc166babd4ec4a9149d4993c3d4dd3"
 dependencies = [
- "anyhow",
  "base64-codec",
+ "io-free",
  "io-http",
  "log",
  "pimalaya-stream",
+ "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-http"
 version = "0.9.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80214cd8fd62f9ce721483416c1f4cf1b924c2a11f6fd9151f0d3dfa627856ed"
+source = "git+https://github.com/pimalaya/io-http?branch=coroutine-v2#d720c51fa8e057cefeb02c5e9af89f5f5ffcbc11"
 dependencies = [
- "anyhow",
  "base64-codec",
  "httparse",
+ "io-free",
  "log",
  "pimalaya-stream",
  "secrecy",
- "thiserror",
+ "serde",
  "url",
 ]
 
 [[package]]
 name = "io-imap"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6dc29abf0aaf7b213697a91648634609ff7261fbe7dbcbfe5a33095567d87937"
+source = "git+https://github.com/pimalaya/io-imap?branch=coroutine-v2#8e3843ef45203b684fe7925ad7cce5511c797342"
 dependencies = [
- "anyhow",
  "base64-codec",
  "chrono",
  "imap-codec",
+ "io-free",
  "io-sasl",
  "log",
  "mime-rs",
- "pimalaya-stream",
- "rand",
  "secrecy",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a884f979ba07c6cccdcba1b3a73e72f77dc6a3ec8ea8b23257983732f0b22b78"
+source = "git+https://github.com/pimalaya/io-jmap?branch=coroutine-v2#ab3114b14ab4d4e4197603f212a839d1e1e956d3"
 dependencies = [
- "anyhow",
+ "io-free",
  "io-http",
  "log",
  "pimalaya-stream",
  "secrecy",
  "serde",
  "serde_json",
- "thiserror",
  "url",
 ]
 
 [[package]]
 name = "io-maildir"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8c41dd642096f7d5c04ce782a72e6664a0d11cad8bd67738a1fa15eacdf83118"
+source = "git+https://github.com/pimalaya/io-maildir?branch=coroutine-v2#38cc2ca13a8ba0ed2e9e65aebaf837207e787f94"
 dependencies = [
  "gethostname",
+ "io-free",
  "log",
  "mail-parser",
- "thiserror",
+ "pimalaya-stream",
 ]
 
 [[package]]
 name = "io-msgraph"
 version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2969ed68c121c86ca07ef9ffbe7df384ef2ac4e7ec06f95b888eef2de4662e05"
+source = "git+https://github.com/pimalaya/io-msgraph?branch=coroutine-v2#679362f989673f7be6acf15fe15b94c21deb3438"
 dependencies = [
- "anyhow",
  "base64-codec",
+ "io-free",
  "io-http",
  "log",
  "pimalaya-stream",
+ "secrecy",
  "serde",
  "serde_json",
  "url",
@@ -984,12 +980,11 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4d011668b36e4e6380b4cc24edc82e1c683712e3aa0e7368f61fec8ec47e360f"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#1f3d5a04a1c41488e02e07409e098696fab373ff"
 dependencies = [
- "anyhow",
  "base64-codec",
  "getrandom 0.4.3",
+ "io-free",
  "io-http",
  "log",
  "pimalaya-stream",
@@ -999,7 +994,6 @@ dependencies = [
  "serde_json",
  "sha1",
  "sha2",
- "thiserror",
  "url",
 ]
 
@@ -1024,13 +1018,12 @@ dependencies = [
 [[package]]
 name = "io-proxy"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "08d43e8139aa88f8248928a607a60767b93fc4bebf1e1d36ce761554b7397b3c"
+source = "git+https://github.com/pimalaya/io-proxy?branch=coroutine-v2#1bd85bbe44e254e574bb442ab381f50037ebbd28"
 dependencies = [
  "base64-codec",
+ "io-free",
  "log",
  "secrecy",
- "thiserror",
 ]
 
 [[package]]
@@ -1052,16 +1045,14 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d22a84654879a8d8f7dea688fd08a42bb85251f88d2f0f44089981e7869e30a"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#dd0e7959b606f8fa89bb37fb0b82dd805d1c155a"
 dependencies = [
- "anyhow",
+ "io-free",
  "io-http",
  "log",
  "memchr",
- "pimalaya-stream",
+ "secrecy",
  "serde",
- "thiserror",
  "url",
 ]
 
@@ -1541,15 +1532,17 @@ dependencies = [
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "696292f67a3d82d113a279435d4cf6088c5cf2632e166662f28b91268d959e4a"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#89f78700bbccf118834f3fb1fb939bd967e7eb91"
 dependencies = [
  "anyhow",
+ "io-free",
  "io-proxy",
  "log",
  "native-tls",
+ "percent-encoding",
  "rustls",
  "rustls-platform-verifier",
+ "same-file",
  "secrecy",
  "uds_windows",
  "url",
@@ -1791,7 +1784,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1849,7 +1842,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2007,9 +2000,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -2180,7 +2173,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2440,7 +2433,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

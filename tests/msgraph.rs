@@ -17,7 +17,7 @@
 mod common;
 
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions},
+    client::{MsgraphClient, MsgraphClientStd, MsgraphClientStdOptions},
     field::MsgraphField,
     rest::users::{
         calendars::MsgraphCalendar,
@@ -33,11 +33,11 @@ use crate::common::*;
 
 /// Opens a Graph client on the test mailbox.
 fn connect(token: &str) -> MsgraphClientStd {
-    let options = MsgraphClientStdConnectOptions {
+    let options = MsgraphClientStdOptions {
         user_id: msgraph_user(),
         ..Default::default()
     };
-    MsgraphClientStd::connect(token, options).expect("connect to Graph")
+    MsgraphClientStd::new(format!("Bearer {token}").into(), options)
 }
 
 /// The `msgraph` block watching `key` = `id` on the test mailbox.
