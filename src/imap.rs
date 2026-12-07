@@ -904,6 +904,13 @@ mod tests {
     /// next UID of `arrivals` then waiting for DONE, the IDLE past them
     /// held.
     fn idling(arrivals: Vec<u32>) -> ImapConfig {
+        idle_server(arrivals, false)
+    }
+
+    /// Starts a server as [`idling`] does, also offering QRESYNC when
+    /// `qresync`, its mailbox answering `HIGHESTMODSEQ 0` as a mailbox
+    /// never written does.
+    fn idle_server(arrivals: Vec<u32>, qresync: bool) -> ImapConfig {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -914,10 +921,12 @@ mod tests {
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut uids = vec![1];
             let mut arrivals = arrivals.into_iter();
+            let greeting: &[u8] = match qresync {
+                true => b"* PREAUTH [CAPABILITY IMAP4rev1 IDLE ENABLE CONDSTORE QRESYNC] ready\r\n",
+                false => b"* PREAUTH [CAPABILITY IMAP4rev1 IDLE] ready\r\n",
+            };
 
-            stream
-                .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1 IDLE] ready\r\n")
-                .unwrap();
+            stream.write_all(greeting).unwrap();
 
             loop {
                 let mut line = String::new();
@@ -928,9 +937,14 @@ mod tests {
                 let mut words = line.split_whitespace();
                 let tag = words.next().unwrap_or_default();
                 let data = match words.next().unwrap_or_default() {
+                    "ENABLE" => String::from("* ENABLED QRESYNC\r\n"),
                     "EXAMINE" => {
                         let exists = uids.len();
-                        format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n")
+                        let modseq = match qresync {
+                            true => "* OK [HIGHESTMODSEQ 0] modseq\r\n",
+                            false => "",
+                        };
+                        format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n{modseq}")
                     }
                     "UID" => uids
                         .iter()
@@ -1063,6 +1077,43 @@ mod tests {
         });
 
         assert!(result.is_ok(), "{result:?}");
+    }
+
+    /// A mailbox never written answers `HIGHESTMODSEQ 0` under QRESYNC:
+    /// the watch still opens and reports the first arrival.
+    #[test]
+    fn a_mailbox_at_modseq_zero_reports_its_first_arrival() {
+        let config = idle_server(vec![2], true);
+
+        let (result, events) = within(Duration::from_secs(10), move || {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut events = Vec::new();
+
+            let on_event = |event, _| {
+                events.push(event);
+                crate::poll::stop(&shutdown);
+            };
+            let result = watch_idle(
+                &config,
+                "INBOX",
+                None,
+                &mut None,
+                &shutdown,
+                || (),
+                on_event,
+            );
+
+            (result.map_err(|err| format!("{err:#}")), events)
+        });
+
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(
+            vec![WatchEvent::ItemAdded {
+                domain: WatchDomain::Message,
+                id: String::from("2"),
+            }],
+            events
+        );
     }
 
     /// The silence a command failed on labels that command alone: the

@@ -18,6 +18,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - The TLS features forward to pimalaya-stream alone.
 - The minimum Rust version is 1.92.
 
+### Fixed
+
+- An IMAP watch on a mailbox never written (`HIGHESTMODSEQ 0`) or without modification sequences (`NOMODSEQ`) no longer fails under QRESYNC: it re-reads the mailbox until the server names a resync point (io-imap 3fe6063).
+
 ### Security
 
 - An `https://` proxy URL is refused: TLS to the proxy is not supported, and taking it as plain HTTP sent its credentials in clear.
