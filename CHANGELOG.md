@@ -20,6 +20,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- An IMAP watch whose server never completes one of its commands (the DONE ending an IDLE, an EXAMINE, a UID FETCH) fails after 60 seconds of silence and is reopened, resuming from what it knew, where it held the account until carillon was restarted.
 - An IMAP watch on a mailbox never written (`HIGHESTMODSEQ 0`) or without modification sequences (`NOMODSEQ`) no longer fails under QRESYNC: it re-reads the mailbox until the server names a resync point (io-imap 3fe6063).
 
 ### Security

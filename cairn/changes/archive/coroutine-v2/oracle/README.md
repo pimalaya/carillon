@@ -1,3 +1,9 @@
+---
+cairn: change
+id: coroutine-v2
+part: oracle
+---
+
 # The oracle of coroutine-v2
 
 tests/oracle.rs runs the binary `CARILLON_ORACLE_BIN` names through one fixed list of commands and writes a record per case under `CARILLON_ORACLE_OUT`; two binaries are compared with `diff -r`. oracle-8345218/ beside this folder is master's record.

@@ -93,7 +93,7 @@ impl Net {
 
     /// Lets a read asking no deadline wait `silence` at most from now on,
     /// for ever when `None`.
-    #[cfg(any(feature = "imap", feature = "jmap"))]
+    #[cfg(feature = "jmap")]
     pub fn set_silence(&mut self, silence: Option<Duration>) {
         self.silence = silence;
     }

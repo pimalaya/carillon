@@ -317,11 +317,13 @@ pub fn watch_poll(
 
 /// Opens the session and runs the watch on it until it ends.
 ///
-/// The session waits [`SILENCE`] at most for the server while it opens;
-/// the watch waits for it as long as it takes, its IDLE refreshed on the
-/// watch's own clock. A watch interrupted while it waits leaves its IDLE
-/// running: the stream is closed with it, a shutdown asking nothing more
-/// of the server.
+/// Every command of the session, its opening included, waits [`SILENCE`]
+/// at most for the server, so one that never completes (a DONE, an
+/// EXAMINE, a UID FETCH) fails the watch, which reconnects and resumes;
+/// an IDLE waits as long as the watch's own clock asks, each of its reads
+/// naming its own deadline. A watch interrupted while it waits leaves its
+/// IDLE running: the stream is closed with it, a shutdown asking nothing
+/// more of the server.
 ///
 /// A failure other than a lost connection drops `resume`: a refusal takes
 /// a new baseline, a mailbox recreated meanwhile refusing the state of
@@ -342,8 +344,6 @@ fn watch(
     if resume.is_some() {
         debug!("resuming the imap watch from what the last one knew");
     }
-
-    host.net.set_silence(None);
 
     let mut on_open = Some(on_open);
     let mut opened = || {
@@ -1114,6 +1114,73 @@ mod tests {
             }],
             events
         );
+    }
+
+    /// A server that never completes the DONE ending an IDLE fails the
+    /// watch once its silence passed, the state kept for the reconnect,
+    /// instead of holding the account for ever.
+    #[test]
+    fn a_done_the_server_never_completes_fails_the_watch() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else {
+                return;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let greeting = b"* PREAUTH [CAPABILITY IMAP4rev1 IDLE] ready\r\n";
+            stream.write_all(greeting).unwrap();
+
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+
+                let mut words = line.split_whitespace();
+                let tag = words.next().unwrap_or_default();
+                let data = match words.next().unwrap_or_default() {
+                    "EXAMINE" => String::from("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n"),
+                    "UID" => String::from("* 1 FETCH (UID 1 FLAGS ())\r\n"),
+                    "IDLE" => {
+                        let _ = stream.write_all(b"+ idling\r\n* 2 EXISTS\r\n");
+                        let _ = reader.read_line(&mut String::new());
+                        thread::sleep(SILENCE * 10);
+                        return;
+                    }
+                    _ => String::new(),
+                };
+
+                let answer = format!("{data}{tag} OK done\r\n");
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+
+        let config: ImapConfig = from_str(&format!(
+            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
+        ))
+        .unwrap();
+
+        let (result, resume) = within(SILENCE * 5, move || {
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let mut resume = None;
+            let result = watch_idle(
+                &config,
+                "INBOX",
+                None,
+                &mut resume,
+                &shutdown,
+                || (),
+                |_, _| (),
+            );
+
+            (result.map_err(|err| format!("{err:#}")), resume)
+        });
+
+        let err = result.unwrap_err();
+        assert!(err.contains("sent nothing"), "{err}");
+        assert!(resume.is_some());
     }
 
     /// The silence a command failed on labels that command alone: the
