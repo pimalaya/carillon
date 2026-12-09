@@ -5,48 +5,33 @@
 //!
 //! The watch is io-imap's `imap_mailbox_watch`, which holds IDLE and
 //! reports UID-keyed deltas, named by the server under QRESYNC and diffed
-//! locally without it. This module runs it on a host of its own
+//! locally without it. This module runs it on an [`App`] of its own
 //! ([`ImapHost`]) on the account's thread, translating each delta as the
-//! watch hands it over, so carillon owns no watcher. What a watch knew
-//! when its connection was lost is handed to the next one, which reports
-//! what moved meanwhile.
+//! app's watch module hands it over, so carillon owns no watcher. What a
+//! watch knew when its connection was lost is handed to the next one,
+//! which reports what moved meanwhile.
 //!
 //! A delta names a UID, never a subject, so [`Resolver`] reads the
-//! envelope on a second connection.
+//! envelope on a second connection, an app of its own.
 
 use std::{
     collections::BTreeSet,
     num::NonZeroU32,
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
-use io_free::{
-    buffer::ReadBuffer,
-    io::Io,
-    net::Handle,
-    pump::{Pump, PumpState},
-    time::{TimeInterrupted, TimeNow, TimeSleep},
-    vocab,
-};
+use anyhow::{Result, anyhow};
+use io_free::run::Run;
 use io_imap::{
-    client::ImapClientError,
-    coroutine::ImapTagNext,
-    rfc3501::{
-        examine::imap_mailbox_examine,
-        fetch::{ImapMessageFetchOptions, imap_message_fetch_first},
-    },
-    send::IMAP_MAX_MESSAGE_LEN,
-    session::{
-        ImapSessionOpenOptions, ImapSessionTransport, default_alpn, default_port, imap_session_open,
-    },
+    client::{ImapRun, ImapSession, ImapWatchRun, error::ImapClientError},
+    rfc3501::fetch::{ImapMessageFetchOptions, imap_message_fetch_first},
+    session::{ImapSessionOpenOptions, ImapSessionTransport, default_alpn, default_port},
     types::{
-        core::{NString, Tag},
+        core::NString,
         envelope::Address,
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
         flag::Flag,
@@ -54,8 +39,8 @@ use io_imap::{
         response::{Capability, Code},
     },
     watch::{
-        ImapMailboxWatchEmit, ImapMailboxWatchEvent, ImapMailboxWatchOpen, ImapMailboxWatchOptions,
-        ImapMailboxWatchState, imap_mailbox_watch,
+        ImapMailboxWatchEvent, ImapMailboxWatchOptions, ImapMailboxWatchState,
+        ImapMailboxWatchYield,
     },
 };
 use io_sasl::mechanism::Sasl;
@@ -65,153 +50,60 @@ use pimalaya_config::secret::SecretResolver;
 use url::Url;
 
 use crate::{
-    config::{
-        imap::{ImapConfig, resolve_auto_id_params},
-        proxy::ProxyConfig,
-    },
+    app::{App, AppView, net::SILENCE},
+    config::imap::{ImapConfig, resolve_auto_id_params},
     error::ErrorCode,
     event::{ItemSummary, WatchDomain, WatchEvent},
-    net::{Net, SILENCE},
-    poll,
 };
 
 /// How long a polling watch waits between two re-reads, unless the
 /// config says otherwise.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The size the read buffer starts at, in octets.
-const READ_BUFFER_SIZE: usize = 16 * 1024;
-
-/// The size the read buffer may grow to, in octets: a response may reach
-/// io-imap's bound with bytes of the next one behind it.
-const READ_BUFFER_LIMIT: usize = 2 * IMAP_MAX_MESSAGE_LEN;
-
-vocab! {
-    CarillonImap, CarillonImapYield, CarillonImapOutput {
-        Net(group io_free::net_group),
-        Tag(ImapTagNext),
-        Now(TimeNow),
-        Sleep(TimeSleep),
-        Emit(ImapMailboxWatchEmit),
-        Open(ImapMailboxWatchOpen),
-    }
+/// One IMAP session: the app its commands run on, and the session they
+/// address.
+pub struct ImapHost<'a> {
+    app: App<'a>,
+    session: ImapSession,
 }
 
-/// One IMAP session over carillon's own network: the stream's handle,
-/// the buffer its responses are read in, its command tags, and the
-/// monotonic clock and the sleeps a watch asks, which a shutdown ends.
-pub struct ImapHost {
-    net: Net,
-    buffer: ReadBuffer,
-    tags: u32,
-    handle: Handle,
-    shutdown: Arc<AtomicBool>,
-    origin: Instant,
+/// The view an IMAP session opens its connections with: the backend's
+/// TLS and proxy, the proxy password resolved through `resolver`, each
+/// read looking at `shutdown` and waiting [`SILENCE`] at most.
+pub fn view(
+    config: &ImapConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
 }
 
-impl ImapHost {
-    /// Runs `coroutine` to completion, handing a watch's opening to
-    /// `on_open` and its deltas to `on_emit`.
-    fn run<F, T, E>(
-        &mut self,
-        coroutine: F,
-        on_open: &mut dyn FnMut(),
-        on_emit: &mut dyn FnMut(ImapMailboxWatchEvent),
-    ) -> Result<T, ImapClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        ImapClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        self.net.forget_silence();
-        let mut pump = Pump::<CarillonImap, _, _>::new(coroutine, &mut self.buffer);
-
-        let output = loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => match request {
-                    CarillonImapYield::Net(ask) => self.net.answer(ask, answer),
-                    CarillonImapYield::Tag(()) => {
-                        self.tags += 1;
-                        let tag = Tag::try_from(format!("C{}", self.tags))
-                            .expect("a letter and digits make an IMAP tag");
-                        answer.reply(CarillonImapOutput::Tag(tag));
-                    }
-                    CarillonImapYield::Now(()) => {
-                        answer.reply(CarillonImapOutput::Now(self.origin.elapsed()));
-                    }
-                    CarillonImapYield::Sleep(duration) => {
-                        let slept = match poll::sleep(duration, &self.shutdown) {
-                            true => Ok(()),
-                            false => Err(TimeInterrupted),
-                        };
-                        answer.reply(CarillonImapOutput::Sleep(slept));
-                    }
-                    CarillonImapYield::Emit(event) => {
-                        on_emit(event);
-                        answer.reply(CarillonImapOutput::Emit(()));
-                    }
-                    CarillonImapYield::Open(()) => {
-                        on_open();
-                        answer.reply(CarillonImapOutput::Open(()));
-                    }
-                },
-                PumpState::Complete(output) => break output,
-            }
-        };
-
-        Ok(output?)
-    }
-
-    /// Runs a command to completion, the server's silence named above its
-    /// failure.
-    fn command<F, T, E>(&mut self, coroutine: F) -> Result<T>
-    where
-        F: Future<Output = Result<T, E>>,
-        ImapClientError: From<E>,
-    {
-        let output = self.run(coroutine, &mut || (), &mut |_| ());
-        output.map_err(|err| self.failure(err))
-    }
-
-    /// `err`, the server's silence named above it when the host read
-    /// timed out on it.
-    fn failure(&self, err: ImapClientError) -> anyhow::Error {
-        let err = anyhow::Error::from(err);
-
-        match self.net.silent() {
-            Some(silent) => err.context(silent),
-            None => err,
-        }
-    }
-}
-
-/// Opens an authenticated session, with the capabilities the handshake
-/// reported.
-///
-/// Every protocol decision (transport from the scheme, STARTTLS ordering,
-/// the `ID` quirk, the SASL-IR policy) belongs to io-imap's session
-/// coroutine; this only resolves the config into its inputs.
+/// Opens a session and drops it, which is what `account check` needs.
 ///
 /// The credential is resolved through `resolver`, so a caller opening
 /// several backends of one account spawns each distinct credential
 /// command once.
-pub fn open(
-    config: &ImapConfig,
-    resolver: &mut SecretResolver,
-) -> Result<(ImapHost, Vec<Capability<'static>>)> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    connect(config, resolver, &shutdown)
+pub fn probe(config: &ImapConfig, resolver: &mut SecretResolver) -> Result<()> {
+    let view = view(config, resolver, &Arc::default())?;
+    connect(&view, config, resolver)?;
+    Ok(())
 }
 
-/// Opens a session as [`open`] does, its reads interrupted once
-/// `shutdown` is set, each waiting [`SILENCE`] at most.
-fn connect(
+/// Opens an authenticated session on an app built from `view`, with the
+/// capabilities the handshake reported.
+///
+/// Every protocol decision (transport from the scheme, STARTTLS ordering,
+/// the `ID` quirk, the SASL-IR policy) belongs to io-imap's session
+/// coroutine; this only resolves the config into its inputs, the
+/// credential through `resolver`.
+fn connect<'a>(
+    view: &'a AppView,
     config: &ImapConfig,
     resolver: &mut SecretResolver,
-    shutdown: &Arc<AtomicBool>,
-) -> Result<(ImapHost, Vec<Capability<'static>>)> {
+) -> Result<(ImapHost<'a>, Vec<Capability<'static>>)> {
+    let mut app = App::from_view(view);
     let alpn = config.alpn.clone().unwrap_or_else(default_alpn);
-    let tls = config.tls.clone().into_tls(alpn.clone());
 
     let server = parse_server(&config.server)?;
     let sasl: Option<Sasl> = config
@@ -222,12 +114,13 @@ fn connect(
                 .host_str()
                 .ok_or_else(|| anyhow!("Cannot derive host from IMAP server `{server}`"))?;
             let port = server.port().unwrap_or(default_port(server.scheme()));
-            sasl.try_into_sasl(host, port, resolver)
+            sasl.try_into_sasl(host, port, |secret| {
+                Ok(app.run(|io| resolver.resolve(io, secret))?)
+            })
         })
         .transpose()?;
 
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-    let session = ImapSessionOpenOptions {
+    let opts = ImapSessionOpenOptions {
         starttls: config.starttls,
         auto_id: resolve_auto_id_params(&config.id)?,
         sasl_ir: config.sasl_ir,
@@ -239,27 +132,36 @@ fn connect(
     trace!("server: {server}");
 
     let transport = ImapSessionTransport::from_url(&server)?;
-    let mut host = ImapHost {
-        net: Net::new(tls, proxy, shutdown.clone(), Some(SILENCE)),
-        buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
-        tags: 0,
-        handle: Handle(0),
-        shutdown: shutdown.clone(),
-        origin: Instant::now(),
-    };
+    let open = |app: &mut App| app.imap_session_open(&transport, sasl, opts);
+    let (session, capability) = command(&mut app, open)?;
 
-    let io = Io::<CarillonImap>::new();
-    let (handle, data) = host.command(imap_session_open(io, &transport, sasl, session))?;
-    host.handle = handle;
+    Ok((ImapHost { app, session }, capability))
+}
 
-    Ok((host, data.capability))
+/// Runs one command on `app`, a silence an earlier one failed on
+/// forgotten, the server's silence named above its failure when the read
+/// of `app` timed out on it.
+fn command<'a, T>(
+    app: &mut App<'a>,
+    run: impl FnOnce(&mut App<'a>) -> Result<T, ImapClientError>,
+) -> Result<T> {
+    app.modules.net.forget_silence();
+
+    run(app).map_err(|err| {
+        let err = anyhow::Error::from(err);
+
+        match app.modules.net.silent() {
+            Some(silent) => err.context(silent),
+            None => err,
+        }
+    })
 }
 
 /// Watches `collection` over a held IDLE, until the connection ends or
-/// `shutdown` is set.
+/// the view's shutdown is set.
 ///
 /// The watch runs on this thread, its reads waking each second to look
-/// at `shutdown`, and each event it hands over is passed to `on_event`
+/// at the shutdown, and each event it hands over is passed to `on_event`
 /// before it reads on.
 ///
 /// `resume` holds what the previous watch of the account knew, lent to
@@ -269,11 +171,11 @@ fn connect(
 /// `on_open` is called once the session is authenticated and its mailbox
 /// examined, right before the first wait.
 pub fn watch_idle(
+    view: &AppView,
     config: &ImapConfig,
     collection: &str,
     timeout: Option<Duration>,
     resume: &mut Option<ImapMailboxWatchState>,
-    shutdown: &Arc<AtomicBool>,
     on_open: impl FnOnce(),
     on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
@@ -282,9 +184,7 @@ pub fn watch_idle(
         poll: None,
     };
 
-    watch(
-        config, collection, opts, resume, shutdown, on_open, on_event,
-    )
+    watch(view, config, collection, opts, resume, on_open, on_event)
 }
 
 /// Watches `collection` the same way, re-reading on an interval instead
@@ -297,11 +197,11 @@ pub fn watch_idle(
 /// `on_open` is called once the session is authenticated and its mailbox
 /// examined, right before the first wait.
 pub fn watch_poll(
+    view: &AppView,
     config: &ImapConfig,
     collection: &str,
     interval: Option<Duration>,
     resume: &mut Option<ImapMailboxWatchState>,
-    shutdown: &Arc<AtomicBool>,
     on_open: impl FnOnce(),
     on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
@@ -310,9 +210,7 @@ pub fn watch_poll(
         poll: Some(interval.unwrap_or(POLL_INTERVAL)),
     };
 
-    watch(
-        config, collection, opts, resume, shutdown, on_open, on_event,
-    )
+    watch(view, config, collection, opts, resume, on_open, on_event)
 }
 
 /// Opens the session and runs the watch on it until it ends.
@@ -322,22 +220,22 @@ pub fn watch_poll(
 /// EXAMINE, a UID FETCH) fails the watch, which reconnects and resumes;
 /// an IDLE waits as long as the watch's own clock asks, each of its reads
 /// naming its own deadline. A watch interrupted while it waits leaves its
-/// IDLE running: the stream is closed with it, a shutdown asking nothing
-/// more of the server.
+/// IDLE running: the stream is closed with its app, a shutdown asking
+/// nothing more of the server.
 ///
 /// A failure other than a lost connection drops `resume`: a refusal takes
 /// a new baseline, a mailbox recreated meanwhile refusing the state of
 /// the old one forever.
 fn watch(
+    view: &AppView,
     config: &ImapConfig,
     collection: &str,
     opts: ImapMailboxWatchOptions,
     resume: &mut Option<ImapMailboxWatchState>,
-    shutdown: &Arc<AtomicBool>,
     on_open: impl FnOnce(),
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
-    let (mut host, capability) = connect(config, &mut SecretResolver::new(), shutdown)?;
+    let (mut host, capability) = connect(view, config, &mut SecretResolver::new())?;
     let watched = Mailbox::try_from(collection.to_string())
         .map_err(|err| anyhow!("Invalid mailbox name `{collection}`: {err}"))?;
 
@@ -346,31 +244,35 @@ fn watch(
     }
 
     let mut on_open = Some(on_open);
-    let mut opened = || {
-        if let Some(on_open) = on_open.take() {
-            on_open();
+    host.app.modules.watch.sink = Some(Box::new(move |ask| match ask {
+        ImapMailboxWatchYield::Open(()) => {
+            if let Some(on_open) = on_open.take() {
+                on_open();
+            }
         }
-    };
-    let mut emitted = |event| {
-        for event in translate(event) {
-            on_event(event, None);
+        ImapMailboxWatchYield::Emit(event) => {
+            for event in translate(event) {
+                on_event(event, None);
+            }
         }
-    };
+    }));
 
-    let io = Io::<CarillonImap>::new();
-    let handle = host.handle;
-    let watch = imap_mailbox_watch(io, handle, &capability, watched, resume, opts);
-    let watched = host.run(watch, &mut opened, &mut emitted);
+    let ImapHost { app, session } = &mut host;
+    let watched = command(app, |app| {
+        app.imap_mailbox_watch(session, &capability, watched, resume, opts)
+    });
 
     match watched {
         Ok(_) => Ok(()),
-        Err(_) if shutdown.load(Ordering::SeqCst) => Ok(()),
+        Err(_) if view.shutdown.load(Ordering::SeqCst) => Ok(()),
         Err(err) => {
-            if !err.is_connection_lost() {
+            let lost = err.downcast_ref::<ImapClientError>();
+
+            if !lost.is_some_and(ImapClientError::is_connection_lost) {
                 *resume = None;
             }
 
-            Err(host.failure(err)).context("imap watch failed")
+            Err(err.context("imap watch failed"))
         }
     }
 }
@@ -431,23 +333,24 @@ fn render_flags(flags: &[Flag<'static>]) -> BTreeSet<String> {
 /// notification wants.
 ///
 /// The watch connection is busy holding IDLE, so resolving rides its own,
-/// opened on the first arrival a hook asks about, its reads looking at
-/// the shutdown flag and failing after [`SILENCE`] of silence, so a
-/// silent server holds neither a Ctrl+C nor the watch for long.
+/// an app of its own built from the session's view, opened on the first
+/// arrival a hook asks about, its reads looking at the shutdown flag and
+/// failing after [`SILENCE`] of silence, so a silent server holds neither
+/// a Ctrl+C nor the watch for long.
 pub struct Resolver<'a> {
+    view: &'a AppView,
     config: &'a ImapConfig,
     mailbox: &'a str,
-    shutdown: &'a Arc<AtomicBool>,
-    host: Option<ImapHost>,
+    host: Option<ImapHost<'a>>,
 }
 
 impl<'a> Resolver<'a> {
     /// Prepares a resolver, opening nothing until something is resolved.
-    pub fn new(config: &'a ImapConfig, mailbox: &'a str, shutdown: &'a Arc<AtomicBool>) -> Self {
+    pub fn new(view: &'a AppView, config: &'a ImapConfig, mailbox: &'a str) -> Self {
         Self {
+            view,
             config,
             mailbox,
-            shutdown,
             host: None,
         }
     }
@@ -457,7 +360,7 @@ impl<'a> Resolver<'a> {
     pub fn summary(&mut self, uid: &str) -> Result<ItemSummary> {
         let fetched = match self.fetch(uid) {
             Ok(summary) => return Ok(summary),
-            Err(err) if self.shutdown.load(Ordering::SeqCst) => Err(err),
+            Err(err) if self.view.shutdown.load(Ordering::SeqCst) => Err(err),
             Err(err) => {
                 debug!("resolver session lost, reconnecting: {err:#}");
                 self.host = None;
@@ -488,19 +391,15 @@ impl<'a> Resolver<'a> {
             Some(host) => host,
             None => {
                 let resolver = &mut SecretResolver::new();
-                let (host, _capability) = connect(self.config, resolver, self.shutdown)?;
+                let (host, _capability) = connect(self.view, self.config, resolver)?;
                 self.host.insert(host)
             }
         };
 
-        let io = Io::<CarillonImap>::new();
-        let handle = host.handle;
-        host.command(imap_mailbox_examine(
-            io,
-            handle,
-            mailbox,
-            Default::default(),
-        ))?;
+        let ImapHost { app, session } = host;
+        command(app, |app| {
+            app.imap_mailbox_examine(session, mailbox, Default::default())
+        })?;
 
         let items =
             MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Envelope]);
@@ -508,8 +407,11 @@ impl<'a> Resolver<'a> {
             uid: true,
             modifiers: Vec::new(),
         };
-        let fetch = imap_message_fetch_first(io, handle, parsed, items, opts);
-        let items = host.command(fetch)?;
+
+        let handle = session.handle;
+        let items = command(app, |app| {
+            app.run(|io| session.run(imap_message_fetch_first(io, handle, parsed, items, opts)))
+        })?;
 
         Ok(summarize(items.into_inner()))
     }
@@ -674,6 +576,11 @@ mod tests {
         }
     }
 
+    /// The view of a session of `config`, its reads looking at `shutdown`.
+    fn session_view(config: &ImapConfig, shutdown: &Arc<AtomicBool>) -> AppView {
+        view(config, &mut SecretResolver::new(), shutdown).unwrap()
+    }
+
     /// Runs one polling watch until its first event, answering what it
     /// ended on, the events it reported, and how many of them came before
     /// the session was reported open, `None` when it never was.
@@ -691,9 +598,8 @@ mod tests {
             events.borrow_mut().push(event);
             shutdown.store(true, Ordering::SeqCst);
         };
-        let result = watch_poll(
-            config, "INBOX", interval, resume, &shutdown, on_open, on_event,
-        );
+        let view = session_view(config, &shutdown);
+        let result = watch_poll(&view, config, "INBOX", interval, resume, on_open, on_event);
 
         (result, events.into_inner(), opened.get())
     }
@@ -874,7 +780,8 @@ mod tests {
     fn a_resolve_refused_with_overquota_is_quota_exceeded() {
         let config = refuse(Some("OVERQUOTA"));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
+        let view = session_view(&config, &shutdown);
+        let mut resolver = Resolver::new(&view, &config, "INBOX");
 
         let err = resolver.summary("1").unwrap_err();
         assert_eq!(
@@ -891,7 +798,8 @@ mod tests {
 
         thread::spawn(move || {
             let shutdown = Arc::new(AtomicBool::new(false));
-            let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
+            let view = session_view(&config, &shutdown);
+            let mut resolver = Resolver::new(&view, &config, "INBOX");
             let summary = resolver.summary("1").map(|_| ());
             sent.send(summary).unwrap();
         });
@@ -987,7 +895,8 @@ mod tests {
     fn a_failed_resolve_drops_its_session() {
         let config = refuse(Some("OVERQUOTA"));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
+        let view = session_view(&config, &shutdown);
+        let mut resolver = Resolver::new(&view, &config, "INBOX");
 
         assert!(resolver.summary("1").is_err());
         assert!(resolver.host.is_none());
@@ -1018,18 +927,19 @@ mod tests {
 
             let on_open = move || {
                 thread::spawn(move || {
-                    thread::sleep(crate::net::SLICE * 3);
+                    thread::sleep(crate::app::net::SLICE * 3);
                     crate::poll::stop(&stopper);
                 });
             };
 
             let started = std::time::Instant::now();
+            let view = session_view(&config, &shutdown);
             let result = watch_idle(
+                &view,
                 &config,
                 "INBOX",
                 None,
                 &mut resume,
-                &shutdown,
                 on_open,
                 |_, _| (),
             );
@@ -1043,7 +953,7 @@ mod tests {
 
         assert!(result.is_ok(), "{result:?}");
         assert!(resume.is_some());
-        assert!(waited < crate::net::SLICE * 6, "{waited:?}");
+        assert!(waited < crate::app::net::SLICE * 6, "{waited:?}");
     }
 
     /// A shutdown requested while a polling watch sleeps between two
@@ -1059,17 +969,18 @@ mod tests {
 
             let on_open = move || {
                 thread::spawn(move || {
-                    thread::sleep(crate::net::SLICE * 3);
+                    thread::sleep(crate::app::net::SLICE * 3);
                     crate::poll::stop(&stopper);
                 });
             };
 
+            let view = session_view(&config, &shutdown);
             let watched = watch_poll(
+                &view,
                 &config,
                 "INBOX",
                 interval,
                 &mut None,
-                &shutdown,
                 on_open,
                 |_, _| (),
             );
@@ -1093,15 +1004,8 @@ mod tests {
                 events.push(event);
                 crate::poll::stop(&shutdown);
             };
-            let result = watch_idle(
-                &config,
-                "INBOX",
-                None,
-                &mut None,
-                &shutdown,
-                || (),
-                on_event,
-            );
+            let view = session_view(&config, &shutdown);
+            let result = watch_idle(&view, &config, "INBOX", None, &mut None, || (), on_event);
 
             (result.map_err(|err| format!("{err:#}")), events)
         });
@@ -1165,15 +1069,8 @@ mod tests {
         let (result, resume) = within(SILENCE * 5, move || {
             let shutdown = Arc::new(AtomicBool::new(false));
             let mut resume = None;
-            let result = watch_idle(
-                &config,
-                "INBOX",
-                None,
-                &mut resume,
-                &shutdown,
-                || (),
-                |_, _| (),
-            );
+            let view = session_view(&config, &shutdown);
+            let result = watch_idle(&view, &config, "INBOX", None, &mut resume, || (), |_, _| ());
 
             (result.map_err(|err| format!("{err:#}")), resume)
         });
@@ -1206,31 +1103,22 @@ mod tests {
         ))
         .unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let (mut host, _) = connect(&config, &mut SecretResolver::new(), &shutdown).unwrap();
-        let io = Io::<CarillonImap>::new();
-        let handle = host.handle;
+        let view = session_view(&config, &shutdown);
+        let (mut host, _) = connect(&view, &config, &mut SecretResolver::new()).unwrap();
+        let ImapHost { app, session } = &mut host;
         let inbox = || Mailbox::try_from(String::from("INBOX")).unwrap();
 
-        let silent = host
-            .command(imap_mailbox_examine(
-                io,
-                handle,
-                inbox(),
-                Default::default(),
-            ))
-            .unwrap_err();
+        let examine =
+            |app: &mut App| app.imap_mailbox_examine(session, inbox(), Default::default());
+        let silent = command(app, examine).unwrap_err();
         assert!(format!("{silent:#}").contains("sent nothing"), "{silent:#}");
 
-        let ended = host
-            .command(imap_mailbox_examine(
-                io,
-                handle,
-                inbox(),
-                Default::default(),
-            ))
-            .unwrap_err();
+        let examine =
+            |app: &mut App| app.imap_mailbox_examine(session, inbox(), Default::default());
+        let ended = command(app, examine).unwrap_err();
         assert!(!format!("{ended:#}").contains("sent nothing"), "{ended:#}");
     }
+
     /// An arrival whose envelope cannot be read, the resolver's server
     /// staying silent, holds the watch until the resolver gives up, then
     /// the next arrival is reported after it.
@@ -1242,7 +1130,8 @@ mod tests {
         let (result, events, resolved) = within(SILENCE * 6, move || {
             let shutdown = Arc::new(AtomicBool::new(false));
             let stopper = shutdown.clone();
-            let mut resolver = Resolver::new(&silent, "INBOX", &shutdown);
+            let silent_view = session_view(&silent, &shutdown);
+            let mut resolver = Resolver::new(&silent_view, &silent, "INBOX");
             let mut events = Vec::new();
             let mut resolved = Vec::new();
 
@@ -1258,15 +1147,8 @@ mod tests {
                 }
             };
 
-            let result = watch_idle(
-                &config,
-                "INBOX",
-                None,
-                &mut None,
-                &shutdown,
-                || (),
-                on_event,
-            );
+            let view = session_view(&config, &shutdown);
+            let result = watch_idle(&view, &config, "INBOX", None, &mut None, || (), on_event);
 
             (result.map_err(|err| format!("{err:#}")), events, resolved)
         });
@@ -1332,7 +1214,7 @@ mod tests {
         let mut nonces = Vec::new();
 
         for _ in 0..2 {
-            let opened = open(&config, &mut SecretResolver::new());
+            let opened = probe(&config, &mut SecretResolver::new());
             assert!(opened.is_err());
 
             let first = got.recv_timeout(Duration::from_secs(5)).unwrap();

@@ -24,7 +24,7 @@ use std::slice;
 
 #[cfg(feature = "gcal")]
 use io_gcal::v3::{
-    client::{GcalClient, GcalClientStd, GcalClientStdOptions},
+    client::{GcalRun, GcalSession},
     rest::{
         calendars::GcalCalendar,
         events::{GcalEvent, GcalEventDateTime},
@@ -32,7 +32,7 @@ use io_gcal::v3::{
 };
 #[cfg(feature = "gmail")]
 use io_gmail::v1::{
-    client::{GmailClient, GmailClientStd, GmailClientStdOptions},
+    client::{GmailRun, GmailSession},
     rest::{
         labels::GmailLabel,
         messages::{
@@ -42,14 +42,12 @@ use io_gmail::v1::{
 };
 #[cfg(feature = "gpeople")]
 use io_gpeople::v1::{
-    client::{GpeopleClient, GpeopleClientStd, GpeopleClientStdOptions},
+    client::{GpeopleRun, GpeopleSession},
     rest::{
         contact_groups::GpeopleContactGroup,
         people::{GpeopleName, GpeoplePerson, GpeoplePersonField},
     },
 };
-#[cfg(feature = "gpeople")]
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
 
 use crate::common::*;
 
@@ -77,14 +75,22 @@ fn a_gmail_label_fires_its_hooks() {
     let token = google_token(GMAIL_SCOPES);
     let connect = || {
         let bearer = format!("Bearer {token}").into();
-        GmailClientStd::new(bearer, GmailClientStdOptions::default())
+        Live {
+            app: app(),
+            session: GmailSession::new(bearer),
+        }
     };
     let tag = tag();
-    let label = connect()
-        .label_create(&GmailLabel {
-            name: tag.clone(),
-            ..Default::default()
-        })
+    let mut client = connect();
+    let label = client
+        .app
+        .gmail_label_create(
+            &mut client.session,
+            &GmailLabel {
+                name: tag.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the label")
         .id;
 
@@ -99,7 +105,8 @@ fn a_gmail_label_fires_its_hooks() {
 
             let mut client = connect();
             let to = client
-                .profile_get()
+                .app
+                .gmail_profile_get(&mut client.session)
                 .expect("read the profile")
                 .email_address;
             let inserted = GmailMessage {
@@ -108,14 +115,19 @@ fn a_gmail_label_fires_its_hooks() {
                 ..Default::default()
             };
             let date = Some(GmailInternalDateSource::DateHeader);
-            let inserted = client.message_insert(&inserted, date, false);
+            let inserted =
+                client
+                    .app
+                    .gmail_message_insert(&mut client.session, &inserted, date, false);
             let message = inserted.expect("insert the message").id;
 
             let line = watcher.wait_for("on-message-add", "the arrival fires");
             assert!(line.contains(&tag), "with its subject: {line}");
 
             client
-                .message_modify(
+                .app
+                .gmail_message_modify(
+                    &mut client.session,
                     &message,
                     &[String::from("STARRED")],
                     &[String::from("UNREAD")],
@@ -129,7 +141,8 @@ fn a_gmail_label_fires_its_hooks() {
             assert!(both.contains("Flagged"), "starred is Flagged: {both}");
 
             client
-                .message_modify(&message, &[], slice::from_ref(&label))
+                .app
+                .gmail_message_modify(&mut client.session, &message, &[], slice::from_ref(&label))
                 .expect("take the label off");
             watcher.wait_for("on-message-remove", "losing the label fires");
         },
@@ -145,15 +158,18 @@ fn a_gmail_label_fires_its_hooks() {
             };
             let mut client = connect();
 
-            if let Ok(found) = client.message_list(&params) {
+            if let Ok(found) = client.app.gmail_message_list(&mut client.session, &params) {
                 for message in found.messages {
-                    if let Err(err) = client.message_delete(&message.id) {
+                    if let Err(err) = client
+                        .app
+                        .gmail_message_delete(&mut client.session, &message.id)
+                    {
                         eprintln!("WARNING: leftover message {}: {err:?}", message.id);
                     }
                 }
             }
 
-            if let Err(err) = client.label_delete(&label) {
+            if let Err(err) = client.app.gmail_label_delete(&mut client.session, &label) {
                 eprintln!("WARNING: leftover label {tag}: {err:?}");
             }
         },
@@ -169,7 +185,10 @@ fn a_google_calendar_fires_its_hooks() {
     let token = google_token(CALENDAR_SCOPES);
     let connect = || {
         let bearer = format!("Bearer {token}").into();
-        GcalClientStd::new(bearer, GcalClientStdOptions::default())
+        Live {
+            app: app(),
+            session: GcalSession::new(bearer),
+        }
     };
     let tag = tag();
     let calendar = google_calendar(&mut connect(), "hooks");
@@ -193,7 +212,9 @@ fn a_google_calendar_fires_its_hooks() {
 
             let mut client = connect();
             let event = client
-                .event_insert(
+                .app
+                .gcal_event_insert(
+                    &mut client.session,
                     &calendar,
                     &GcalEvent {
                         summary: Some(tag.clone()),
@@ -209,7 +230,9 @@ fn a_google_calendar_fires_its_hooks() {
             watcher.wait_for("on-event-add", "the arrival fires");
 
             client
-                .event_patch(
+                .app
+                .gcal_event_patch(
+                    &mut client.session,
                     &calendar,
                     &event,
                     &GcalEvent {
@@ -223,7 +246,8 @@ fn a_google_calendar_fires_its_hooks() {
             watcher.wait_for("on-event-change", "the edit fires");
 
             client
-                .event_delete(&calendar, &event, None, None)
+                .app
+                .gcal_event_delete(&mut client.session, &calendar, &event, None, None)
                 .expect("delete the event");
             watcher.wait_for("on-event-remove", "the removal fires");
         },
@@ -234,7 +258,7 @@ fn a_google_calendar_fires_its_hooks() {
 /// The id of the long-lived calendar `pimalaya-live-carillon-<purpose>`,
 /// created when the calendar list holds none, never deleted.
 #[cfg(feature = "gcal")]
-fn google_calendar(client: &mut GcalClientStd, purpose: &str) -> String {
+fn google_calendar(client: &mut Live<GcalSession>, purpose: &str) -> String {
     use io_gcal::v3::rest::calendar_list::list::GcalCalendarListEntryListParams;
 
     let summary = format!("pimalaya-live-carillon-{purpose}");
@@ -246,7 +270,8 @@ fn google_calendar(client: &mut GcalClientStd, purpose: &str) -> String {
             ..Default::default()
         };
         let list = client
-            .calendar_list_entry_list(&params)
+            .app
+            .gcal_calendar_list_entry_list(&mut client.session, &params)
             .expect("list the calendars");
         let found = list
             .items
@@ -262,10 +287,14 @@ fn google_calendar(client: &mut GcalClientStd, purpose: &str) -> String {
     }
 
     client
-        .calendar_insert(&GcalCalendar {
-            summary: Some(summary),
-            ..Default::default()
-        })
+        .app
+        .gcal_calendar_insert(
+            &mut client.session,
+            &GcalCalendar {
+                summary: Some(summary),
+                ..Default::default()
+            },
+        )
         .expect("create the calendar")
         .id
         .expect("the calendar has an id")
@@ -274,7 +303,7 @@ fn google_calendar(client: &mut GcalClientStd, purpose: &str) -> String {
 /// Deletes every event of the test's own `calendar`, the leftovers of an
 /// earlier run at the start, the run's own at the end.
 #[cfg(feature = "gcal")]
-fn clear_google_calendar(client: &mut GcalClientStd, calendar: &str) {
+fn clear_google_calendar(client: &mut Live<GcalSession>, calendar: &str) {
     use io_gcal::v3::rest::events::{GcalSendUpdates, list::GcalEventListParams};
 
     let mut ids = Vec::new();
@@ -285,7 +314,8 @@ fn clear_google_calendar(client: &mut GcalClientStd, calendar: &str) {
             ..Default::default()
         };
         let events = client
-            .event_list(calendar, &params)
+            .app
+            .gcal_event_list(&mut client.session, calendar, &params)
             .expect("list the calendar's events");
         ids.extend(events.items.into_iter().filter_map(|event| event.id));
         match events.next_page_token {
@@ -296,7 +326,11 @@ fn clear_google_calendar(client: &mut GcalClientStd, calendar: &str) {
 
     for id in ids {
         let none = Some(GcalSendUpdates::None);
-        if let Err(err) = client.event_delete(calendar, &id, none, None) {
+        if let Err(err) =
+            client
+                .app
+                .gcal_event_delete(&mut client.session, calendar, &id, none, None)
+        {
             eprintln!("WARNING: leftover event {id} in {calendar}: {err:?}");
         }
     }
@@ -309,17 +343,16 @@ fn clear_google_calendar(client: &mut GcalClientStd, calendar: &str) {
 #[cfg(feature = "gpeople")]
 fn a_google_contact_group_fires_its_hooks() {
     let token = google_token(CONTACTS_SCOPES);
-    let connect = || {
-        let options = GpeopleClientStdOptions {
-            tls: Tls::default(),
-            proxy: Proxy::None,
-            ..Default::default()
-        };
-        GpeopleClientStd::new(format!("Bearer {token}").into(), options)
+    let connect = || Live {
+        app: app(),
+        session: GpeopleSession::new(format!("Bearer {token}").into()),
     };
     let tag = tag();
-    let group = connect()
-        .contact_group_create(
+    let mut client = connect();
+    let group = client
+        .app
+        .gpeople_contact_group_create(
+            &mut client.session,
             &GpeopleContactGroup {
                 name: Some(tag.clone()),
                 ..Default::default()
@@ -328,8 +361,10 @@ fn a_google_contact_group_fires_its_hooks() {
         )
         .expect("create the group")
         .resource_name;
-    let person = connect()
-        .contact_create(
+    let person = client
+        .app
+        .gpeople_contact_create(
+            &mut client.session,
             &GpeoplePerson {
                 names: vec![GpeopleName {
                     given_name: Some(tag.clone()),
@@ -354,14 +389,26 @@ fn a_google_contact_group_fires_its_hooks() {
 
             let mut client = connect();
             client
-                .contact_group_member_modify(&group, slice::from_ref(&person), &[])
+                .app
+                .gpeople_contact_group_member_modify(
+                    &mut client.session,
+                    &group,
+                    slice::from_ref(&person),
+                    &[],
+                )
                 .expect("add the contact to the group");
             watcher.wait_for("on-card-add", "joining the group fires");
 
             // NOTE: an update must name the current etag, which joining
             // the group moved.
             let current = client
-                .person_get(&person, &[GpeoplePersonField::Names], &[])
+                .app
+                .gpeople_person_get(
+                    &mut client.session,
+                    &person,
+                    &[GpeoplePersonField::Names],
+                    &[],
+                )
                 .expect("read the contact");
             let edited = GpeoplePerson {
                 resource_name: person.clone(),
@@ -374,7 +421,9 @@ fn a_google_contact_group_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .contact_update(
+                .app
+                .gpeople_contact_update(
+                    &mut client.session,
                     &edited,
                     &[GpeoplePersonField::Names],
                     &[GpeoplePersonField::Names],
@@ -384,18 +433,31 @@ fn a_google_contact_group_fires_its_hooks() {
             watcher.wait_for("on-card-change", "the edit fires");
 
             client
-                .contact_group_member_modify(&group, &[], slice::from_ref(&person))
+                .app
+                .gpeople_contact_group_member_modify(
+                    &mut client.session,
+                    &group,
+                    &[],
+                    slice::from_ref(&person),
+                )
                 .expect("take the contact out of the group");
             watcher.wait_for("on-card-remove", "leaving the group fires");
         },
         || {
             let mut client = connect();
 
-            if let Err(err) = client.contact_delete(&person) {
+            if let Err(err) = client
+                .app
+                .gpeople_contact_delete(&mut client.session, &person)
+            {
                 eprintln!("WARNING: leftover contact {person}: {err:?}");
             }
 
-            if let Err(err) = client.contact_group_delete(&group, false) {
+            if let Err(err) =
+                client
+                    .app
+                    .gpeople_contact_group_delete(&mut client.session, &group, false)
+            {
                 eprintln!("WARNING: leftover group {tag}: {err:?}");
             }
         },

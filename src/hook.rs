@@ -22,6 +22,7 @@ pub mod command;
 use std::collections::BTreeMap;
 
 use anyhow::{Error, Result, bail};
+use io_free::run::Run;
 #[cfg(birthday)]
 use jiff::civil::Date;
 #[cfg(alarm)]
@@ -34,16 +35,15 @@ use pimalaya_config::{
 use schemars::JsonSchema;
 use serde::Serialize;
 
-#[cfg(all(alarm, feature = "notify"))]
-use crate::alarm::AlarmAction;
 #[cfg(alarm)]
 use crate::alarm::AlarmFiring;
-#[cfg(birthday)]
-use crate::{birthday::BirthdayFiring, config::BirthdayHook};
 use crate::{
+    app,
     config::{FlagHook, Hook, ItemHook},
     event::{ItemSummary, WatchEvent},
 };
+#[cfg(birthday)]
+use crate::{birthday::BirthdayFiring, config::BirthdayHook};
 
 /// The one variable every backend means the same way.
 const ID_VAR: &str = "id";
@@ -80,10 +80,6 @@ const ALARM_VARS: &[&str] = &[
 ];
 /// What a birthday hook adds: the date, and the card stating it.
 const BIRTHDAY_VARS: &[&str] = &["uid", "name", "kind", "date", "age", "late"];
-/// The sound an `AUDIO` alarm asks the notification for, from the
-/// freedesktop sound naming specification.
-#[cfg(all(alarm, feature = "notify"))]
-const ALARM_SOUND: &str = "alarm-clock-elapsed";
 
 /// Which of its two reactions a hook failed to run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, JsonSchema)]
@@ -407,9 +403,8 @@ fn insert_party(
 
 /// Fires `on-alarm-trigger` for one firing of an alarm of `collection`.
 ///
-/// Times reach the hook as RFC 3339 in the system's zone, and an `AUDIO`
-/// alarm's notification asks for the freedesktop alarm sound. Hands back
-/// the reactions that failed and the command to run.
+/// Times reach the hook as RFC 3339 in the system's zone. Hands back the
+/// reactions that failed and the command to run.
 #[cfg(alarm)]
 pub fn run_alarm(
     hook: &ItemHook,
@@ -439,17 +434,11 @@ pub fn run_alarm(
         firing.at.map(|at| rfc3339(at, &zone)).unwrap_or_default(),
     );
 
-    #[cfg(feature = "notify")]
-    let sound = (firing.action == AlarmAction::Audio).then_some(ALARM_SOUND);
-    #[cfg(not(feature = "notify"))]
-    let sound = None;
-
-    fire_with(
+    fire(
         hook.notify.as_ref(),
         hook.command.as_ref(),
         hook.timeout,
         &vars,
-        sound,
     )
 }
 
@@ -499,29 +488,18 @@ pub fn rfc3339(instant: i64, zone: &TimeZone) -> String {
     }
 }
 
-/// Shows the notification a hook can carry and hands back its command.
+/// Shows the notification a hook can carry and hands back its command,
+/// with the variables.
 fn fire(
     notify: Option<&NotificationTemplate>,
     command: Option<&CommandConfig>,
     timeout: Option<Timeout>,
     vars: &BTreeMap<&'static str, String>,
 ) -> HookFired {
-    fire_with(notify, command, timeout, vars, None)
-}
-
-/// Shows the notification a hook can carry, asking for `sound` when one
-/// is given, and hands back its command with the variables.
-fn fire_with(
-    notify: Option<&NotificationTemplate>,
-    command: Option<&CommandConfig>,
-    timeout: Option<Timeout>,
-    vars: &BTreeMap<&'static str, String>,
-    sound: Option<&'static str>,
-) -> HookFired {
     let mut failures = Vec::new();
 
     if let Some(notify) = notify
-        && let Err(error) = fire_notification(notify, vars, sound)
+        && let Err(error) = fire_notification(notify, vars)
     {
         let reaction = HookReaction::Notify;
         failures.push(HookFailure { reaction, error });
@@ -539,24 +517,15 @@ fn fire_with(
     HookFired { failures, command }
 }
 
-/// Expands the template and shows the desktop notification.
+/// Expands the template and sends the desktop notification through the
+/// notify module of an app of its own.
 fn fire_notification(
     template: &NotificationTemplate,
     vars: &BTreeMap<&'static str, String>,
-    sound: Option<&'static str>,
 ) -> Result<()> {
-    #[cfg_attr(not(feature = "notify"), allow(unused_mut))]
-    let mut notification = template.render(|name| vars.get(name).cloned())?;
+    let notification = template.render(|name| vars.get(name).cloned())?;
 
-    #[cfg(feature = "notify")]
-    if let Some(sound) = sound {
-        notification.sound_name(sound);
-    }
-
-    #[cfg(not(feature = "notify"))]
-    let _ = sound;
-
-    if let Err(err) = notification.show() {
+    if let Err(err) = app::boot().run(|io| notification.send(io)) {
         bail!("Cannot show notification: {err}");
     }
 

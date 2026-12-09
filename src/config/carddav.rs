@@ -4,6 +4,7 @@
 //! fires. The transport half is [`crate::config::dav`]'s.
 
 use anyhow::Result;
+use pimalaya_config::net::{ProxyConfig, TlsConfig};
 use serde::Deserialize;
 use url::Url;
 
@@ -11,8 +12,6 @@ use crate::{
     config::{
         BirthdayHook, Hook, ItemHook,
         dav::{DavAuthConfig, DavServer, DavWatchConfig, ascii_url},
-        proxy::ProxyConfig,
-        tls::TlsConfig,
     },
     event::WatchEvent,
     hook::{self, HookCollection, Vocabulary},

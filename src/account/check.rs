@@ -25,6 +25,8 @@ use pimalaya_config::toml::TomlConfig;
 #[cfg(dav)]
 use url::Url;
 
+#[cfg(network)]
+use crate::config::tls_check;
 #[cfg(feature = "gcal")]
 use crate::gcal;
 #[cfg(feature = "gmail")]
@@ -164,7 +166,7 @@ impl AccountCheckCommand {
         {
             let result = msgraph::probe(&msgraph_config, &mut resolver);
             let mut check = row("msgraph", result);
-            check.tls = Some(msgraph_config.tls.check());
+            check.tls = Some(tls_check(&msgraph_config.tls));
             backends.push(check);
         }
 
@@ -180,7 +182,7 @@ impl AccountCheckCommand {
         {
             let result = gmail::probe(&gmail_config, &mut resolver);
             let mut check = row("gmail", result);
-            check.tls = Some(gmail_config.tls.check());
+            check.tls = Some(tls_check(&gmail_config.tls));
             backends.push(check);
         }
 
@@ -196,7 +198,7 @@ impl AccountCheckCommand {
         {
             let result = gcal::probe(&gcal_config, &mut resolver);
             let mut check = row("gcal", result);
-            check.tls = Some(gcal_config.tls.check());
+            check.tls = Some(tls_check(&gcal_config.tls));
             backends.push(check);
         }
 
@@ -212,7 +214,7 @@ impl AccountCheckCommand {
         {
             let result = gpeople::probe(&gpeople_config, &mut resolver);
             let mut check = row("gpeople", result);
-            check.tls = Some(gpeople_config.tls.check());
+            check.tls = Some(tls_check(&gpeople_config.tls));
             backends.push(check);
         }
 
@@ -275,25 +277,25 @@ fn row(backend: &'static str, result: Result<()>) -> BackendCheck<ErrorCode> {
 fn check_imap(imap_config: ImapConfig, resolver: &mut SecretResolver) -> BackendCheck<ErrorCode> {
     // NOTE: opening the session is the check: it runs the same
     // transport, greeting and authentication a watch would.
-    let result = imap::open(&imap_config, resolver).map(|_| ());
+    let result = imap::probe(&imap_config, resolver);
 
     let server = imap::parse_server(&imap_config.server);
     let plain = server.is_ok_and(|url| url.scheme() == "imap") && !imap_config.starttls;
 
     let mut check = row("imap", result);
-    check.tls = (!plain).then(|| imap_config.tls.check());
+    check.tls = (!plain).then(|| tls_check(&imap_config.tls));
     check
 }
 
 #[cfg(feature = "jmap")]
 fn check_jmap(jmap_config: JmapConfig, resolver: &mut SecretResolver) -> BackendCheck<ErrorCode> {
-    let result = jmap::open(&jmap_config, resolver).map(|_| ());
+    let result = jmap::probe(&jmap_config, resolver);
 
     let server = jmap::parse_server(&jmap_config.server);
     let plain = server.is_ok_and(|url| url.scheme() == "http");
 
     let mut check = row("jmap", result);
-    check.tls = (!plain).then(|| jmap_config.tls.check());
+    check.tls = (!plain).then(|| tls_check(&jmap_config.tls));
     check
 }
 
@@ -316,7 +318,7 @@ fn check_dav(
     let url = server.home.cloned();
     let url = url.or_else(|| server.server.and_then(|server| Url::parse(server).ok()));
     let plain = url.is_some_and(|url| url.scheme() == "http");
-    let tls = (!plain).then(|| server.tls.check());
+    let tls = (!plain).then(|| tls_check(server.tls));
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let result = dav::probe(server, home, collection, &shutdown, resolver);

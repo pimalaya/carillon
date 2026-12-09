@@ -29,10 +29,9 @@ use std::env;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use io_jmap::{
-    client::{JmapClient, JmapClientStd, JmapClientStdConnectOptions},
+    client::{JmapClientState, JmapRun},
     rfc8620::request::JmapRequest,
 };
-use pimalaya_stream::proxy::Proxy;
 use serde_json::{Value, from_str, json};
 use url::Url;
 
@@ -58,7 +57,7 @@ const USING: &[&str] = &[
 
 /// A JMAP session the test makes its changes through.
 struct Jmap {
-    client: JmapClientStd,
+    client: Live<JmapClientState>,
     account: String,
 }
 
@@ -66,14 +65,13 @@ impl Jmap {
     /// Opens a session on `server` with the `Authorization` value `auth`.
     fn open(server: &str, auth: &str) -> Self {
         let url = Url::parse(server).unwrap();
-        let opts = JmapClientStdConnectOptions {
-            proxy: Proxy::None,
-            ..Default::default()
+        let mut client = Live {
+            app: app(),
+            session: JmapClientState::new(auth.to_string().into()),
         };
-        let mut client =
-            JmapClientStd::connect(&url, auth.to_string().into(), opts).expect("connect to JMAP");
         let account = client
-            .session_get(&url)
+            .app
+            .jmap_session_get(&mut client.session, &url)
             .expect("read the session")
             .primary_account_id_for("urn:ietf:params:jmap:mail");
 
@@ -82,13 +80,19 @@ impl Jmap {
 
     /// The address the session belongs to.
     fn username(&self) -> String {
-        self.client.session().unwrap().username.clone()
+        self.client
+            .session
+            .session
+            .as_ref()
+            .unwrap()
+            .username
+            .clone()
     }
 
     /// The capabilities of [`USING`] the server advertises, a server
     /// refusing a request that declares one it lacks.
     fn using(&self) -> Vec<String> {
-        let advertised = &self.client.session().unwrap().capabilities;
+        let advertised = &self.client.session.session.as_ref().unwrap().capabilities;
 
         USING
             .iter()
@@ -106,7 +110,8 @@ impl Jmap {
             method_calls: vec![(method.to_string(), args, String::from("0"))],
             created_ids: None,
         };
-        let response = self.client.raw(request).expect("send the call");
+        let Live { app, session } = &mut self.client;
+        let response = app.jmap_raw(session, request).expect("send the call");
         let (name, response, _) = response.method_responses.into_iter().next().unwrap();
         assert_eq!(method, name, "{method} failed: {response}");
 

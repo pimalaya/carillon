@@ -11,7 +11,6 @@
 //! event it did not change.
 
 use std::{
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,8 +19,9 @@ use std::{
 };
 
 use anyhow::{Context, Error, Result, anyhow};
+use io_free::run::Run;
 use io_gcal::v3::{
-    client::{GcalClient, GcalClientError},
+    client::{GcalRun, GcalSession},
     rest::{
         calendar_list::list::GcalCalendarListEntryListParams,
         events::{GcalEvent, GcalEventStatus, list::GcalEventListParams},
@@ -30,14 +30,14 @@ use io_gcal::v3::{
 };
 use log::{debug, trace};
 use pimalaya_config::secret::SecretResolver;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 
 use crate::{
-    config::{gcal::GcalConfig, proxy::ProxyConfig},
+    app::{App, AppView, net::SILENCE},
+    config::gcal::GcalConfig,
     error::{self, ErrorCode, GoogleAnswer, google_code},
     event::{ItemSummary, WatchDomain, WatchEvent},
     http::HttpHost,
-    net::SILENCE,
     picture::{self, Item, Known},
     poll,
 };
@@ -50,68 +50,38 @@ const EVENT_PAGE: u32 = 2500;
 const PRIMARY: &str = "primary";
 
 /// Carillon's HTTP host serving the Calendar API.
-pub type GcalHost = HttpHost<GcalContext>;
+pub type GcalHost<'a> = HttpHost<'a, GcalSession>;
 
-/// What io-gcal's client trait reads off the host.
-pub struct GcalContext {
-    /// The `Authorization` header value every request carries.
-    http_auth: SecretString,
-}
-
-impl GcalClient for GcalHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GcalClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GcalClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
-
-/// Opens a host for the Calendar API, resolving the token through
-/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
-/// most. Nothing is sent yet.
-pub fn open(
+/// The view a Calendar API session opens its connections with, its proxy
+/// password resolved through `resolver`, its reads looking at `shutdown`
+/// and waiting [`SILENCE`] at most.
+fn view(
     config: &GcalConfig,
     resolver: &mut SecretResolver,
     shutdown: &Arc<AtomicBool>,
-) -> Result<GcalHost> {
-    let alpn = config
-        .alpn
-        .clone()
-        .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let tls = config.tls.clone().into_tls(alpn.clone());
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-    let token = resolver.resolve(config.auth.token.clone())?;
-    let context = GcalContext {
-        http_auth: format!("Bearer {}", token.expose_secret()).into(),
-    };
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
+}
+
+/// Opens a host for the Calendar API on an app built from `view`,
+/// resolving the token through `resolver`. Nothing is sent yet.
+pub fn open<'a>(
+    view: &'a AppView,
+    config: &GcalConfig,
+    resolver: &mut SecretResolver,
+) -> Result<GcalHost<'a>> {
+    let mut app = App::from_view(view);
+    let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
+    let mut session = GcalSession::new(format!("Bearer {}", token.expose_secret()).into());
+
+    if let Some(alpn) = &config.alpn {
+        session.layer.alpn = alpn.clone();
+    }
 
     debug!("opened gcal connection");
 
-    let shutdown = shutdown.clone();
-    Ok(HttpHost::new(
-        tls,
-        proxy,
-        alpn,
-        shutdown,
-        Some(SILENCE),
-        context,
-    ))
-}
-
-/// `err`, the server's silence named above it when the host read timed
-/// out on it.
-fn silenced(host: &GcalHost, err: Error) -> Error {
-    match host.silent() {
-        Some(silent) => err.context(silent),
-        None => err,
-    }
+    Ok(HttpHost { app, session })
 }
 
 /// Opens the connection, resolves the calendar and reads one page of it,
@@ -119,10 +89,10 @@ fn silenced(host: &GcalHost, err: Error) -> Error {
 ///
 /// The read is what proves the token: `primary` resolves with no request.
 pub fn probe(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut client = open(config, resolver, &shutdown)?;
+    let view = view(config, resolver, &Arc::default())?;
+    let mut client = open(&view, config, resolver)?;
     let read = read_one(&mut client, &config.calendar);
-    read.map_err(|err| silenced(&client, err))
+    read.map_err(|err| client.silenced(err))
 }
 
 /// Resolves the calendar `name` and reads one event of it.
@@ -134,7 +104,8 @@ fn read_one(client: &mut GcalHost, name: &str) -> Result<()> {
     };
 
     client
-        .event_list(&id, &params)
+        .app
+        .gcal_event_list(&mut client.session, &id, &params)
         .context("cannot read the watched calendar")?;
 
     Ok(())
@@ -153,9 +124,11 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let resolver = &mut SecretResolver::new();
+    let view = view(config, resolver, shutdown)?;
+    let mut client = open(&view, config, resolver)?;
     let armed = Watched::arm(&mut client, &config.calendar);
-    let mut watched = armed.map_err(|err| silenced(&client, err))?;
+    let mut watched = armed.map_err(|err| client.silenced(err))?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -166,10 +139,11 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new(), shutdown),
+            || open(&view, config, &mut SecretResolver::new()),
             |client| {
+                client.forget_silence();
                 let round = watched.round(client, &mut on_event);
-                round.map_err(|err| silenced(client, err))
+                round.map_err(|err| client.silenced(err))
             },
         )?;
     }
@@ -287,7 +261,8 @@ fn list(
             ..Default::default()
         };
         let page = client
-            .event_list(calendar, &params)
+            .app
+            .gcal_event_list(&mut client.session, calendar, &params)
             .context("cannot list the watched calendar")?;
 
         events.extend(page.items);
@@ -344,7 +319,8 @@ pub fn calendars(client: &mut GcalHost) -> Result<Vec<(String, String)>> {
             ..Default::default()
         };
         let page = client
-            .calendar_list_entry_list(&params)
+            .app
+            .gcal_calendar_list_entry_list(&mut client.session, &params)
             .context("cannot list google calendars")?;
 
         calendars.extend(page.items.into_iter().filter_map(|entry| {
@@ -363,16 +339,15 @@ pub fn calendars(client: &mut GcalHost) -> Result<Vec<(String, String)>> {
 fn is_expired(err: &Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GcalClientError>(),
-            Some(GcalClientError::Send(send)) if send.is_sync_token_expired()
+            cause.downcast_ref::<GcalSendError>(),
+            Some(send) if send.is_sync_token_expired()
         )
     })
 }
 
 /// The code of a Google Calendar refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GcalClientError::Send(GcalSendError::Api(err)) = cause.downcast_ref::<GcalClientError>()?
-    else {
+    let GcalSendError::Api(err) = cause.downcast_ref::<GcalSendError>()? else {
         return None;
     };
 
@@ -387,16 +362,17 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use crate::{gcal::*, http_script::answering};
+    use secrecy::SecretString;
+
+    use crate::{gcal::*, http_script};
 
     /// A Calendar host on a network answering `answers`.
-    fn scripted(answers: &[(&str, &str)]) -> GcalHost {
-        let (script, _) = answering(answers);
-        let context = GcalContext {
-            http_auth: SecretString::from("Bearer token"),
-        };
+    fn scripted(answers: &[(&str, &str)]) -> GcalHost<'static> {
+        let (app, _) = http_script::app(answers);
+        let mut session = GcalSession::new(SecretString::from("Bearer token"));
+        session.layer.probe = false;
 
-        HttpHost::scripted(script, context)
+        HttpHost { app, session }
     }
 
     /// The failure a watch meets arming on a named calendar, whose

@@ -17,7 +17,7 @@ carillon SHALL build url's IDNA without a Unicode back end, `idna_adapter` being
 - **THEN** it is refused naming `bücher.example` and its Punycode form, and the same account loads with `caldav.home = "https://xn--bcher-kva.example/dav/calendars/alice/"`
 
 ### Requirement: Carillon is an io-free host
-carillon SHALL run every coroutine of io-imap, io-jmap, io-webdav, io-msgraph, io-gmail, io-gcal, io-gpeople and io-maildir on hosts of its own, answering the network with pimalaya-stream's `NetHost`, the filesystem with its `FsHost` and HTTP with io-http's `HttpLayer`, and SHALL name no std client of a family crate under src/. The JMAP, Microsoft Graph, Gmail, Google Calendar, Google People and Maildir backends SHALL implement their library's client trait over that host, and the DAV backends SHALL run io-webdav's coroutines on it, addressing collections by path, an href a server returns asked of the configured server under its path alone. The IMAP backend SHALL run io-imap's coroutines over one vocabulary of carillon's own, holding the network group, the tag, the clock, the sleep and the watch's two requests, the watch being no method of io-imap's client trait. A host SHALL be built per session, from the backend's TLS and proxy and a credential resolved for it, and dropped with the session. The pimdir backend SHALL keep io-pimdir 1.x's reader, which is no io-free coroutine and brings no family crate. The live suites MAY use the std clients, as dev-dependencies. A build SHALL hold one version of each family crate.
+carillon SHALL run every coroutine of io-imap, io-jmap, io-webdav, io-msgraph, io-gmail, io-gcal, io-gpeople, io-maildir and pimalaya-config on one catalogue declared with io-free's `app!` (src/app.rs), and SHALL name no std client of a family crate under src/. The network SHALL be carillon's net module over io-free-hosts' `net::std`, built from the backend's `tls` and `proxy` tables as pimalaya-config's `profile_view` projects them; the environment, the files, the programs and the notifications io-free-hosts' modules. The backends SHALL call their library's extension traits on that catalogue, IMAP's watch handing its opening and its changes to a module of carillon's own, and the DAV backends SHALL run io-webdav's coroutines through its session, addressing collections by path, an href a server returns asked of the configured server under its path alone. An `App` SHALL be built per connection from its backend's view and dropped with it. The pimdir backend SHALL keep io-pimdir 1.x's reader, which is no io-free coroutine. A build SHALL hold one version of each family crate.
 
 #### Scenario: No std client in the sources
 - **GIVEN** the sources of carillon
@@ -29,8 +29,8 @@ carillon SHALL run every coroutine of io-imap, io-jmap, io-webdav, io-msgraph, i
 - **WHEN** `cargo tree -d` runs
 - **THEN** it names no io- crate and no pimalaya- crate twice
 
-### Requirement: The TLS provider is pimalaya-stream's
-The `rustls-ring`, `rustls-aws` and `native-tls` features SHALL forward to pimalaya-stream alone, no protocol library carrying a TLS feature, and `vendored` SHALL forward to pimalaya-stream, io-pimdir and pimalaya-config. A backend feature SHALL build alone with a provider, and `maildir` with none.
+### Requirement: The TLS provider is io-free-hosts'
+The `rustls-ring`, `rustls-aws` and `native-tls` features SHALL forward to io-free-hosts alone, no protocol library carrying a TLS feature, and `vendored` SHALL forward to io-free-hosts and io-pimdir. A backend feature SHALL build alone with a provider, and `maildir` with none.
 
 #### Scenario: A Maildir build without TLS
 - **GIVEN** `cargo build --no-default-features --features maildir`

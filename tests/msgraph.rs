@@ -17,7 +17,7 @@
 mod common;
 
 use io_msgraph::v1::{
-    client::{MsgraphClient, MsgraphClientStd, MsgraphClientStdOptions},
+    client::{MsgraphRun, MsgraphSession},
     field::MsgraphField,
     rest::users::{
         calendars::MsgraphCalendar,
@@ -32,12 +32,14 @@ use io_msgraph::v1::{
 use crate::common::*;
 
 /// Opens a Graph client on the test mailbox.
-fn connect(token: &str) -> MsgraphClientStd {
-    let options = MsgraphClientStdOptions {
-        user_id: msgraph_user(),
-        ..Default::default()
-    };
-    MsgraphClientStd::new(format!("Bearer {token}").into(), options)
+fn connect(token: &str) -> Live<MsgraphSession> {
+    let mut session = MsgraphSession::new(format!("Bearer {token}").into());
+    session.user_id = msgraph_user();
+
+    Live {
+        app: app(),
+        session,
+    }
 }
 
 /// The `msgraph` block watching `key` = `id` on the test mailbox.
@@ -56,11 +58,16 @@ fn block(key: &str, id: &str) -> String {
 fn a_graph_mail_folder_fires_its_hooks() {
     let token = msgraph_token();
     let tag = tag();
-    let folder = connect(&token)
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: tag.clone(),
-            ..Default::default()
-        })
+    let mut client = connect(&token);
+    let folder = client
+        .app
+        .msgraph_mail_folder_create(
+            &mut client.session,
+            &MsgraphMailFolder {
+                display_name: tag.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the folder")
         .response
         .id;
@@ -81,7 +88,12 @@ fn a_graph_mail_folder_fires_its_hooks() {
 
             let mut client = connect(&token);
             let message = client
-                .message_create_mime(Some(&folder), message(&tag, &msgraph_user()).as_bytes())
+                .app
+                .msgraph_message_create_mime(
+                    &mut client.session,
+                    Some(&folder),
+                    message(&tag, &msgraph_user()).as_bytes(),
+                )
                 .expect("file the message")
                 .response
                 .id;
@@ -94,19 +106,28 @@ fn a_graph_mail_folder_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .message_update(&message, &edit)
+                .app
+                .msgraph_message_update(&mut client.session, &message, &edit)
                 .expect("edit the draft");
             watcher.wait_for("on-message-change", "the edit fires");
 
             let attachment = client
-                .attachment_create(&message, "note.txt", b"carillon", Some("text/plain"))
+                .app
+                .msgraph_attachment_create(
+                    &mut client.session,
+                    &message,
+                    "note.txt",
+                    b"carillon",
+                    Some("text/plain"),
+                )
                 .expect("attach a file to the draft")
                 .response
                 .id;
             watcher.wait_for("on-message-change", "the attachment fires");
 
             client
-                .attachment_delete(&message, &attachment)
+                .app
+                .msgraph_attachment_delete(&mut client.session, &message, &attachment)
                 .expect("detach the file");
             watcher.wait_for("on-message-change", "the detachment fires");
 
@@ -118,7 +139,8 @@ fn a_graph_mail_folder_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .message_update(&message, &unread)
+                .app
+                .msgraph_message_update(&mut client.session, &message, &unread)
                 .expect("mark the message unread");
             watcher.settle();
 
@@ -130,7 +152,8 @@ fn a_graph_mail_folder_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .message_update(&message, &patch)
+                .app
+                .msgraph_message_update(&mut client.session, &message, &patch)
                 .expect("read and flag the message");
 
             let first = watcher.wait_for("on-flag-add", "a flag fires");
@@ -139,11 +162,18 @@ fn a_graph_mail_folder_fires_its_hooks() {
             assert!(both.contains("Seen"), "read is Seen: {both}");
             assert!(both.contains("Flagged"), "a follow-up is Flagged: {both}");
 
-            client.message_delete(&message).expect("delete the message");
+            client
+                .app
+                .msgraph_message_delete(&mut client.session, &message)
+                .expect("delete the message");
             watcher.wait_for("on-message-remove", "the removal fires");
         },
         || {
-            if let Err(err) = connect(&token).mail_folder_delete(&folder) {
+            let mut client = connect(&token);
+            if let Err(err) = client
+                .app
+                .msgraph_mail_folder_delete(&mut client.session, &folder)
+            {
                 eprintln!("WARNING: leftover folder {tag}: {err:?}");
             }
         },
@@ -157,11 +187,16 @@ fn a_graph_mail_folder_fires_its_hooks() {
 fn a_graph_contact_folder_fires_its_hooks() {
     let token = msgraph_token();
     let tag = tag();
-    let folder = connect(&token)
-        .contact_folder_create(&MsgraphContactFolder {
-            display_name: tag.clone(),
-            ..Default::default()
-        })
+    let mut client = connect(&token);
+    let folder = client
+        .app
+        .msgraph_contact_folder_create(
+            &mut client.session,
+            &MsgraphContactFolder {
+                display_name: tag.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the contact folder")
         .response
         .id;
@@ -177,7 +212,9 @@ fn a_graph_contact_folder_fires_its_hooks() {
 
             let mut client = connect(&token);
             let contact = client
-                .contact_create(
+                .app
+                .msgraph_contact_create(
+                    &mut client.session,
                     Some(&folder),
                     &MsgraphContact {
                         given_name: MsgraphField::Set(tag.clone()),
@@ -190,7 +227,9 @@ fn a_graph_contact_folder_fires_its_hooks() {
             watcher.wait_for("on-card-add", "the arrival fires");
 
             client
-                .contact_update(
+                .app
+                .msgraph_contact_update(
+                    &mut client.session,
                     &contact,
                     &MsgraphContact {
                         surname: MsgraphField::Set(String::from("Edited")),
@@ -200,11 +239,18 @@ fn a_graph_contact_folder_fires_its_hooks() {
                 .expect("edit the contact");
             watcher.wait_for("on-card-change", "the edit fires");
 
-            client.contact_delete(&contact).expect("delete the contact");
+            client
+                .app
+                .msgraph_contact_delete(&mut client.session, &contact)
+                .expect("delete the contact");
             watcher.wait_for("on-card-remove", "the removal fires");
         },
         || {
-            if let Err(err) = connect(&token).contact_folder_delete(&folder) {
+            let mut client = connect(&token);
+            if let Err(err) = client
+                .app
+                .msgraph_contact_folder_delete(&mut client.session, &folder)
+            {
                 eprintln!("WARNING: leftover contact folder {tag}: {err:?}");
             }
         },
@@ -218,11 +264,16 @@ fn a_graph_contact_folder_fires_its_hooks() {
 fn a_graph_calendar_fires_its_hooks() {
     let token = msgraph_token();
     let tag = tag();
-    let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag.clone()),
-            ..Default::default()
-        })
+    let mut client = connect(&token);
+    let calendar = client
+        .app
+        .msgraph_calendar_create(
+            &mut client.session,
+            &MsgraphCalendar {
+                name: MsgraphField::Set(tag.clone()),
+                ..Default::default()
+            },
+        )
         .expect("create the calendar")
         .response
         .id;
@@ -246,7 +297,9 @@ fn a_graph_calendar_fires_its_hooks() {
 
             let mut client = connect(&token);
             let event = client
-                .event_create(
+                .app
+                .msgraph_event_create(
+                    &mut client.session,
                     Some(&calendar),
                     &MsgraphEvent {
                         subject: MsgraphField::Set(tag.clone()),
@@ -261,7 +314,9 @@ fn a_graph_calendar_fires_its_hooks() {
             watcher.wait_for("on-event-add", "the arrival fires");
 
             client
-                .event_update(
+                .app
+                .msgraph_event_update(
+                    &mut client.session,
                     &event,
                     &MsgraphEvent {
                         subject: MsgraphField::Set(format!("{tag} edited")),
@@ -271,11 +326,18 @@ fn a_graph_calendar_fires_its_hooks() {
                 .expect("edit the event");
             watcher.wait_for("on-event-change", "the edit fires");
 
-            client.event_delete(&event).expect("delete the event");
+            client
+                .app
+                .msgraph_event_delete(&mut client.session, &event)
+                .expect("delete the event");
             watcher.wait_for("on-event-remove", "the removal fires");
         },
         || {
-            if let Err(err) = connect(&token).calendar_delete(&calendar) {
+            let mut client = connect(&token);
+            if let Err(err) = client
+                .app
+                .msgraph_calendar_delete(&mut client.session, &calendar)
+            {
                 eprintln!("WARNING: leftover calendar {tag}: {err:?}");
             }
         },

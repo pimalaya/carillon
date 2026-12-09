@@ -4,14 +4,13 @@
 //! and the hooks.
 
 use anyhow::Result;
+use pimalaya_config::net::{ProxyConfig, TlsConfig};
 use serde::Deserialize;
 
 use crate::{
     config::{
         api::{ApiWatchConfig, BearerAuthConfig},
         domains::{DOMAINS, DomainsHookConfig, domain_collection, refuse_unwatched},
-        proxy::ProxyConfig,
-        tls::TlsConfig,
     },
     event::WatchDomain,
     hook::HookCollection,

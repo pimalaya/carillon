@@ -24,19 +24,20 @@ use std::{
     panic::{self, AssertUnwindSafe},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::LazyLock,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use io_free_hosts::net::view::NetView;
 use io_oauth::{
-    client::{Oauth20Client, Oauth20ClientStd},
+    client::{Oauth20Run, Oauth20Session},
     rfc6749::client_credentials::*,
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
         auth_grant::Oauth20JwtBearerGrantRequestParams,
     },
 };
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -63,6 +64,30 @@ const INTERVAL: u64 = 3;
 /// How long the baseline, or a change reaching its hook, may take: the
 /// providers acknowledge a write before every change feed shows it.
 const SETTLE: Duration = Duration::from_secs(120);
+
+/// The network settings the suites make their changes with: the default
+/// TLS and the system's proxy.
+static NET: LazyLock<NetView> = LazyLock::new(NetView::default);
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+    time: io_free_hosts::time::std;
+}
+
+/// An app the suites run the protocol crates' commands on.
+pub fn app() -> App<'static> {
+    App::new(&*NET)
+}
+
+/// The app of a suite's own session beside the `session` its protocol
+/// crate's commands are lent.
+pub struct Live<S> {
+    /// The app the commands run on.
+    pub app: App<'static>,
+    /// What the commands are lent.
+    pub session: S,
+}
 
 /// A name no earlier run used, for every resource a run creates.
 pub fn tag() -> String {
@@ -270,8 +295,7 @@ pub fn google_token(scopes: &[&str]) -> String {
     let signer = Oauth20JwtBearerKey::from_pkcs8_pem(&key.private_key)
         .expect("the service account key holds a PKCS#8 private key");
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a URL");
-    let host = NetHost::new(Tls::default(), Proxy::default());
-    let mut client = Oauth20ClientStd::new(host, token_uri, key.client_email.as_str());
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -282,7 +306,7 @@ pub fn google_token(scopes: &[&str]) -> String {
             .collect(),
         ..Default::default()
     };
-    let assertion = client
+    let assertion = session
         .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -290,8 +314,8 @@ pub fn google_token(scopes: &[&str]) -> String {
         scope: Default::default(),
     };
 
-    match client
-        .jwt_bearer_grant_request(params)
+    match app()
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),
@@ -321,16 +345,15 @@ pub fn msgraph_token() -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()
         .expect("the token URI is a URL");
-    let host = NetHost::new(Tls::default(), Proxy::default());
-    let mut client = Oauth20ClientStd::new(host, token_uri, client_id.as_str());
-    client.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
+    let mut session = Oauth20Session::new(token_uri, client_id.as_str());
+    session.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
 
     let params = Oauth20ClientCredentialsRequestParams {
         scope: [Cow::from(MSGRAPH_SCOPE)].into_iter().collect(),
     };
 
-    match client
-        .client_credentials_request(params)
+    match app()
+        .oauth20_client_credentials_request(&mut session, params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),

@@ -46,10 +46,6 @@ pub mod maildir;
 pub mod msgraph;
 #[cfg(feature = "pimdir")]
 pub mod pimdir;
-#[cfg(network)]
-pub mod proxy;
-#[cfg(network)]
-pub mod tls;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -60,12 +56,17 @@ use std::{
 #[cfg(any(dav, feature = "jmap"))]
 use anyhow::bail;
 use anyhow::{Context, Result};
+use io_free::run::Run;
 #[cfg(birthday)]
 use jiff::civil::Time;
+#[cfg(network)]
+use pimalaya_cli::account::BackendCheckTls;
+#[cfg(network)]
+use pimalaya_config::net::{ProxyConfig, RustlsCryptoConfig, TlsConfig, TlsProviderConfig};
 use pimalaya_config::{
     command::{CommandConfig, Timeout},
     notify::NotificationTemplate,
-    toml::TomlConfig,
+    toml::{LoadError, TomlConfig, load},
 };
 use serde::Deserialize;
 #[cfg(not(all(
@@ -81,11 +82,12 @@ use serde::Deserialize;
     feature = "pimdir"
 )))]
 use serde::de;
-#[cfg(birthday)]
+#[cfg(any(birthday, not(feature = "notify")))]
 use serde::{Deserializer, de::Error as _};
 #[cfg(any(dav, feature = "jmap"))]
 use url::{ParseError, Url};
 
+use crate::app;
 #[cfg(birthday)]
 use crate::birthday::BirthdayRule;
 
@@ -119,14 +121,24 @@ impl TomlConfig for Config {
 }
 
 impl Config {
-    /// Loads the config from `config_paths`.
+    /// Loads the config from `config_paths`, every default location that
+    /// exists when none is given, on an app of its own.
     ///
-    /// No configuration fails with pimalaya-config's `ConfigMissingError`,
-    /// naming the path looked at, the first `-c` path or else the default
-    /// one, and the documented sample: carillon writes none, an account
-    /// being written by hand.
+    /// No configuration fails with pimalaya-config's `ConfigMissingError`
+    /// alone, naming the path looked at, the first `-c` path or else the
+    /// default one, and the documented sample: carillon writes none, an
+    /// account being written by hand.
     pub fn load(config_paths: &[PathBuf]) -> Result<Config> {
-        let config = <Config as TomlConfig>::load(config_paths)?;
+        let paths: Vec<String> = config_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+
+        let config: Config = match app::boot().run(|io| load(io, &paths)) {
+            Ok(config) => config,
+            Err(LoadError::Missing(missing)) => return Err(missing.into()),
+            Err(err) => return Err(err.into()),
+        };
 
         #[cfg(network)]
         let config = config.with_inherited_network();
@@ -172,7 +184,7 @@ pub struct AccountConfig {
     /// its own block names one.
     #[cfg(network)]
     #[serde(default)]
-    pub proxy: Option<proxy::ProxyConfig>,
+    pub proxy: Option<ProxyConfig>,
     /// Read and unused: this build has no network backend.
     #[cfg(not(network))]
     #[serde(default)]
@@ -182,7 +194,7 @@ pub struct AccountConfig {
     /// where its own `tls` table leaves one unset.
     #[cfg(network)]
     #[serde(default)]
-    pub tls: Option<tls::TlsConfig>,
+    pub tls: Option<TlsConfig>,
     /// Read and unused: this build has no network backend.
     #[cfg(not(network))]
     #[serde(default)]
@@ -444,6 +456,10 @@ pub enum Hook<'a> {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ItemHook {
+    #[cfg_attr(
+        not(feature = "notify"),
+        serde(default, deserialize_with = "notify_unbuilt")
+    )]
     pub notify: Option<NotificationTemplate>,
     /// A shell line, or a program and its arguments, run with the
     /// variables in its environment.
@@ -464,6 +480,10 @@ pub struct ItemHook {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct FlagHook {
+    #[cfg_attr(
+        not(feature = "notify"),
+        serde(default, deserialize_with = "notify_unbuilt")
+    )]
     pub notify: Option<NotificationTemplate>,
     /// A shell line, or a program and its arguments, run with the
     /// variables in its environment.
@@ -487,6 +507,10 @@ pub struct FlagHook {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BirthdayHook {
+    #[cfg_attr(
+        not(feature = "notify"),
+        serde(default, deserialize_with = "notify_unbuilt")
+    )]
     pub notify: Option<NotificationTemplate>,
     /// A shell line, or a program and its arguments, run with the
     /// variables in its environment.
@@ -535,6 +559,37 @@ fn time_of_day<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Time, D::Er
     input
         .parse()
         .map_err(|_| D::Error::custom(format!("invalid time of day `{input}`, expected HH:MM")))
+}
+
+/// Refuses a notification, this build having no notify module to show it
+/// with.
+#[cfg(not(feature = "notify"))]
+fn notify_unbuilt<'de, D: Deserializer<'de>>(
+    _: D,
+) -> Result<Option<NotificationTemplate>, D::Error> {
+    Err(D::Error::custom("Missing `notify` cargo feature"))
+}
+
+/// A backend's `tls` table as `account check` names it, `null` where the
+/// build's default answers.
+#[cfg(network)]
+pub fn tls_check(tls: &TlsConfig) -> BackendCheckTls {
+    let provider = tls.provider.as_ref().map(|provider| match provider {
+        TlsProviderConfig::Rustls => "rustls",
+        TlsProviderConfig::NativeTls => "native-tls",
+    });
+
+    let crypto = tls.rustls.crypto.as_ref().map(|crypto| match crypto {
+        RustlsCryptoConfig::Aws => "aws",
+        RustlsCryptoConfig::Ring => "ring",
+    });
+
+    BackendCheckTls {
+        provider: provider.map(String::from),
+        crypto: crypto.map(String::from),
+        cert: tls.cert.as_ref().map(|cert| cert.display().to_string()),
+        client_cert: tls.client.as_ref().map(|c| c.cert.display().to_string()),
+    }
 }
 
 /// Parses `input` into a URL, a host that is not ASCII refused with the
@@ -589,19 +644,19 @@ impl PollWatchConfig {
 
 #[cfg(all(test, feature = "imap"))]
 mod tests {
-    use super::*;
+    use std::io::Write;
+
     use pimalaya_config::secret::{Secret, SecretResolver};
     use secrecy::SecretString;
+    use tempfile::NamedTempFile;
+
+    use super::*;
 
     #[cfg(api)]
     use crate::config::api::ApiWatchConfig;
     #[cfg(dav)]
     use crate::config::dav::DavAuthConfig;
-    use crate::config::{
-        imap::{ImapWatchConfig, SaslConfig},
-        proxy::ProxyConfig,
-        tls::TlsProviderConfig,
-    };
+    use crate::config::imap::{ImapWatchConfig, SaslConfig};
     #[cfg(feature = "jmap")]
     use crate::{
         config::jmap::{JmapWatchConfig, PushWatchConfig},
@@ -619,9 +674,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tilde_certificate_path_is_expanded_at_deserialize() {
+    fn a_tilde_certificate_path_is_expanded_as_it_loads() {
         let document = document("imap.tls.cert = \"~/certs/example.pem\"\n");
-        let config: Config = toml::from_str(&document).expect("parse the config");
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(document.as_bytes()).unwrap();
+
+        let config = Config::load(&[file.path().to_path_buf()]).expect("load the config");
         let cert = config.accounts["perso"]
             .imap
             .as_ref()
@@ -712,7 +770,7 @@ mod tests {
             password: Some(Secret::Raw(SecretString::from("secret"))),
         };
 
-        assert!(config.try_into_proxy(&mut SecretResolver::new()).is_err());
+        assert!(config.to_net_proxy(&SecretResolver::new()).is_err());
     }
 
     /// A JMAP account in the shape the tests below vary.

@@ -35,6 +35,13 @@
 //! what moved meanwhile. stream holds what it prints: one event per thing
 //! a session observed, then one result once a signal stopped it.
 //!
+//! app declares the catalogue every coroutine runs on (io-free's `app!`):
+//! each session builds an `App` from the view of its backend, its net
+//! module reading in slices that see a shutdown, and the configuration
+//! loader, the secret commands and the notifications run on one of their
+//! own. http pairs an app with the session state an HTTP library lends
+//! its commands.
+//!
 //! The backends: imap, jmap, maildir, caldav, carddav, msgraph, gmail,
 //! gcal, gpeople and pimdir, each behind the cargo feature named as its
 //! configuration block, learning about changes its own way and reporting
@@ -42,8 +49,7 @@
 //! the protocol crate's; what to do about it is here. poll holds the sleep
 //! every polled backend and the reconnect backoff wait on, which a
 //! shutdown ends at once, and the retry of a failed round on a fresh
-//! connection, read the read every coroutine pump makes over a
-//! socket, and picture what a REST change feed (a Graph delta link, a
+//! connection, and picture what a REST change feed (a Graph delta link, a
 //! Google sync token) is reconciled against.
 //!
 //! The dav module serves the two configured DAV backends, CalDAV and
@@ -77,6 +83,7 @@
 mod account;
 #[cfg(alarm)]
 mod alarm;
+mod app;
 mod backend;
 #[cfg(birthday)]
 mod birthday;
@@ -108,8 +115,6 @@ mod json_schema;
 mod maildir;
 #[cfg(feature = "msgraph")]
 mod msgraph;
-#[cfg(network)]
-mod net;
 #[cfg(any(feature = "msgraph", feature = "gcal", feature = "gpeople"))]
 mod picture;
 #[cfg(feature = "pimdir")]
@@ -118,7 +123,10 @@ mod poll;
 mod stream;
 mod watch;
 
-use std::{path::PathBuf, process};
+use std::{
+    path::{Path, PathBuf},
+    process,
+};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -171,7 +179,8 @@ fn main() {
         && is_wanted(&printer)
     {
         let sample = shipped_sample("carillon");
-        let welcome = cli::welcome(&missing.path, config_paths, sample.as_deref());
+        let path = Path::new(&missing.path);
+        let welcome = cli::welcome(path, config_paths, sample.as_deref());
         eprint!("{welcome}");
         process::exit(EXIT_FAILURE);
     }

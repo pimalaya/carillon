@@ -15,7 +15,6 @@
 
 use std::{
     collections::BTreeSet,
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,8 +23,9 @@ use std::{
 };
 
 use anyhow::{Context, Error, Result, bail};
+use io_free::run::Run;
 use io_msgraph::v1::{
-    client::{MsgraphClient, MsgraphClientError},
+    client::{MsgraphRun, MsgraphSession},
     rest::users::{
         calendars::list::MsgraphCalendarListParams,
         contact_folders::list::MsgraphContactFolderListParams,
@@ -37,17 +37,18 @@ use io_msgraph::v1::{
             delta::{MsgraphMessageDelta, MsgraphMessageDeltaParams},
         },
     },
+    send::MsgraphSendError,
 };
 use log::{debug, trace};
 use pimalaya_config::secret::SecretResolver;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 
 use crate::{
-    config::{msgraph::MsgraphConfig, proxy::ProxyConfig},
+    app::{App, AppView, net::SILENCE},
+    config::msgraph::MsgraphConfig,
     error::ErrorCode,
     event::{ItemSummary, WatchDomain, WatchEvent},
     http::HttpHost,
-    net::SILENCE,
     picture::{self, Item, Known},
     poll,
 };
@@ -76,83 +77,50 @@ const EVENT_PAGE: u32 = 250;
 const DELTA_PAGE: u32 = 1000;
 
 /// Carillon's HTTP host serving Microsoft Graph.
-pub type MsgraphHost = HttpHost<MsgraphContext>;
+pub type MsgraphHost<'a> = HttpHost<'a, MsgraphSession>;
 
-/// What io-msgraph's client trait reads off the host.
-pub struct MsgraphContext {
-    /// The `Authorization` header value every request carries.
-    http_auth: SecretString,
-    /// The mailbox owner: `me`, a user id or a principal name.
-    user_id: String,
-}
-
-impl MsgraphClient for MsgraphHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        MsgraphClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.context.user_id
-    }
-}
-
-/// Opens a host for the Graph API, resolving the token through
-/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
-/// most. Nothing is sent yet.
-pub fn open(
+/// The view a Graph session opens its connections with, its proxy
+/// password resolved through `resolver`, its reads looking at `shutdown`
+/// and waiting [`SILENCE`] at most.
+fn view(
     config: &MsgraphConfig,
     resolver: &mut SecretResolver,
     shutdown: &Arc<AtomicBool>,
-) -> Result<MsgraphHost> {
-    let alpn = config
-        .alpn
-        .clone()
-        .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let tls = config.tls.clone().into_tls(alpn.clone());
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-    let token = resolver.resolve(config.auth.token.clone())?;
-    let context = MsgraphContext {
-        http_auth: format!("Bearer {}", token.expose_secret()).into(),
-        user_id: config.user_id.clone().unwrap_or_else(|| String::from("me")),
-    };
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
+}
+
+/// Opens a host for the Graph API on an app built from `view`, resolving
+/// the token through `resolver`. Nothing is sent yet.
+pub fn open<'a>(
+    view: &'a AppView,
+    config: &MsgraphConfig,
+    resolver: &mut SecretResolver,
+) -> Result<MsgraphHost<'a>> {
+    let mut app = App::from_view(view);
+    let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
+    let mut session = MsgraphSession::new(format!("Bearer {}", token.expose_secret()).into());
+
+    if let Some(user_id) = &config.user_id {
+        session.user_id = user_id.clone();
+    }
+
+    if let Some(alpn) = &config.alpn {
+        session.layer.alpn = alpn.clone();
+    }
 
     debug!("opening msgraph connection");
 
-    let shutdown = shutdown.clone();
-    Ok(HttpHost::new(
-        tls,
-        proxy,
-        alpn,
-        shutdown,
-        Some(SILENCE),
-        context,
-    ))
-}
-
-/// `err`, the server's silence named above it when the host read timed
-/// out on it.
-fn silenced(host: &MsgraphHost, err: Error) -> Error {
-    match host.silent() {
-        Some(silent) => err.context(silent),
-        None => err,
-    }
+    Ok(HttpHost { app, session })
 }
 
 /// Opens the connection and resolves every configured collection, which
 /// proves the transport, the token, its scopes and that each collection
 /// exists.
 pub fn probe(config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut client = open(config, resolver, &shutdown)?;
+    let view = view(config, resolver, &Arc::default())?;
+    let mut client = open(&view, config, resolver)?;
 
     for (domain, collection) in config.collections() {
         let resolved = match domain {
@@ -162,7 +130,7 @@ pub fn probe(config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<()
             WatchDomain::Task => unreachable!("Microsoft Graph watches no task"),
         };
 
-        resolved.map_err(|err| silenced(&client, err))?;
+        resolved.map_err(|err| client.silenced(err))?;
     }
 
     Ok(())
@@ -182,12 +150,14 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let resolver = &mut SecretResolver::new();
+    let view = view(config, resolver, shutdown)?;
+    let mut client = open(&view, config, resolver)?;
     let mut watched = Vec::new();
 
     for (domain, collection) in config.collections() {
         let armed = Watched::arm(&mut client, domain, collection.value, resolve);
-        watched.push(armed.map_err(|err| silenced(&client, err))?);
+        watched.push(armed.map_err(|err| client.silenced(err))?);
     }
 
     on_open();
@@ -201,10 +171,11 @@ pub fn watch(
             poll::retried(
                 &mut client,
                 shutdown,
-                || open(config, &mut SecretResolver::new(), shutdown),
+                || open(&view, config, &mut SecretResolver::new()),
                 |client| {
+                    client.forget_silence();
                     let round = watched.round(client, resolve, &mut on_event);
-                    round.map_err(|err| silenced(client, err))
+                    round.map_err(|err| client.silenced(err))
                 },
             )?;
         }
@@ -399,16 +370,22 @@ impl Watched {
                     MESSAGE_SELECT
                 };
                 let page = match link {
-                    Some(link) => {
-                        client.message_delta_from_link_with_page_size(link, Some(DELTA_PAGE))
-                    }
+                    Some(link) => client.app.msgraph_message_delta_from_link_with_page_size(
+                        &mut client.session,
+                        link,
+                        Some(DELTA_PAGE),
+                    ),
                     None => {
                         let params = MsgraphMessageDeltaParams {
                             select: Some(select),
                             max_page_size: Some(DELTA_PAGE),
                             ..Default::default()
                         };
-                        client.message_delta_with_params(folder, &params)
+                        client.app.msgraph_message_delta_with_params(
+                            &mut client.session,
+                            folder,
+                            &params,
+                        )
                     }
                 }
                 .context("cannot read message changes")?
@@ -419,10 +396,13 @@ impl Watched {
             }
             WatchDomain::Card => {
                 let page = match link {
-                    Some(link) => {
-                        client.contact_delta_from_link_with_page_size(link, Some(DELTA_PAGE))
-                    }
-                    None => client.contact_delta_with_page_size(
+                    Some(link) => client.app.msgraph_contact_delta_from_link_with_page_size(
+                        &mut client.session,
+                        link,
+                        Some(DELTA_PAGE),
+                    ),
+                    None => client.app.msgraph_contact_delta_with_page_size(
+                        &mut client.session,
                         folder,
                         Some(CONTACT_SELECT),
                         Some(DELTA_PAGE),
@@ -449,7 +429,8 @@ impl Watched {
         };
 
         let mut page = client
-            .event_list(self.id.as_deref(), &params)
+            .app
+            .msgraph_event_list(&mut client.session, self.id.as_deref(), &params)
             .context("cannot list the watched calendar")?
             .response;
         let mut known = Known::new();
@@ -468,7 +449,8 @@ impl Watched {
             };
 
             page = client
-                .event_list_from_link(&link)
+                .app
+                .msgraph_event_list_from_link(&mut client.session, &link)
                 .context("cannot list the watched calendar")?
                 .response;
         }
@@ -552,7 +534,8 @@ fn summarize(message: &MsgraphMessage) -> ItemSummary {
 /// ones, then as a well-known name or a nested folder id.
 fn resolve_mail_folder(client: &mut MsgraphHost, name: &str) -> Result<String> {
     let listed = client
-        .mail_folder_list(&MsgraphMailFolderListParams::default())
+        .app
+        .msgraph_mail_folder_list(&mut client.session, &MsgraphMailFolderListParams::default())
         .context("cannot list mail folders")?
         .response;
 
@@ -569,7 +552,8 @@ fn resolve_mail_folder(client: &mut MsgraphHost, name: &str) -> Result<String> {
     // display names, which are localized, and a nested folder is not
     // top-level, so both are asked for directly.
     let folder = client
-        .mail_folder_get(name)
+        .app
+        .msgraph_mail_folder_get(&mut client.session, name)
         .map_err(|err| not_found(WatchDomain::Message, "mail folder", name, err))?
         .response;
 
@@ -593,7 +577,8 @@ fn resolve_contact_folder(client: &mut MsgraphHost, name: &str) -> Result<Option
         ..Default::default()
     };
     let listed = client
-        .contact_folder_list(&params)
+        .app
+        .msgraph_contact_folder_list(&mut client.session, &params)
         .context("cannot list contact folders")?
         .response;
 
@@ -611,7 +596,8 @@ fn resolve_contact_folder(client: &mut MsgraphHost, name: &str) -> Result<Option
     }
 
     let folder = client
-        .contact_folder_get(name)
+        .app
+        .msgraph_contact_folder_get(&mut client.session, name)
         .map_err(|err| not_found(WatchDomain::Card, "contact folder", name, err))?
         .response;
 
@@ -626,7 +612,8 @@ fn resolve_calendar(client: &mut MsgraphHost, name: &str) -> Result<String> {
         ..Default::default()
     };
     let listed = client
-        .calendar_list(&params)
+        .app
+        .msgraph_calendar_list(&mut client.session, &params)
         .context("cannot list calendars")?
         .response;
 
@@ -643,7 +630,8 @@ fn resolve_calendar(client: &mut MsgraphHost, name: &str) -> Result<String> {
     }
 
     let calendar = client
-        .calendar_get(name)
+        .app
+        .msgraph_calendar_get(&mut client.session, name)
         .map_err(|err| not_found(WatchDomain::Event, "calendar", name, err))?
         .response;
 
@@ -653,13 +641,10 @@ fn resolve_calendar(client: &mut MsgraphHost, name: &str) -> Result<String> {
 /// The failure of asking Graph for the collection `name` of `domain`
 /// directly, `what` naming it: a 404, or an id Graph reads as none of its
 /// own (400 `ErrorInvalidIdMalformed`), is that collection not found.
-fn not_found(domain: WatchDomain, what: &str, name: &str, err: MsgraphClientError) -> Error {
-    let missing = match &err {
-        MsgraphClientError::Send(send) => send.api().is_some_and(|api| {
-            api.status == 404 || (api.status == 400 && api.code == "ErrorInvalidIdMalformed")
-        }),
-        _ => false,
-    };
+fn not_found(domain: WatchDomain, what: &str, name: &str, err: MsgraphSendError) -> Error {
+    let missing = err.api().is_some_and(|api| {
+        api.status == 404 || (api.status == 400 && api.code == "ErrorInvalidIdMalformed")
+    });
 
     if !missing {
         return Error::new(err).context(format!("Cannot read {what} `{name}` on Microsoft Graph"));
@@ -673,8 +658,8 @@ fn not_found(domain: WatchDomain, what: &str, name: &str, err: MsgraphClientErro
 fn is_expired(err: &Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<MsgraphClientError>(),
-            Some(MsgraphClientError::Send(send)) if send.status() == Some(410)
+            cause.downcast_ref::<MsgraphSendError>(),
+            Some(send) if send.status() == Some(410)
         )
     })
 }
@@ -683,9 +668,7 @@ fn is_expired(err: &Error) -> bool {
 /// `ErrorQuotaExceeded` or a 507 is `quota-exceeded`, a 429
 /// `rate-limited`, a 403 `permission-denied`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
-        return None;
-    };
+    let send = cause.downcast_ref::<MsgraphSendError>()?;
     let err = send.api()?;
 
     match (err.status, err.code.as_str()) {
@@ -704,22 +687,21 @@ mod tests {
         contacts::delta::MsgraphRemoved,
         messages::{MsgraphEmailAddress, MsgraphFollowupFlag, MsgraphRecipient},
     };
+    use secrecy::SecretString;
 
     use crate::{
-        http_script::{OK, answering},
+        http_script::{self, OK},
         msgraph::*,
     };
 
     /// A Graph host on a network answering `answers`, beside the requests
     /// it is written.
-    fn scripted(answers: &[(&str, &str)]) -> (MsgraphHost, Arc<Mutex<Vec<String>>>) {
-        let (script, requests) = answering(answers);
-        let context = MsgraphContext {
-            http_auth: SecretString::from("Bearer token"),
-            user_id: String::from("me"),
-        };
+    fn scripted(answers: &[(&str, &str)]) -> (MsgraphHost<'static>, Arc<Mutex<Vec<String>>>) {
+        let (app, requests) = http_script::app(answers);
+        let mut session = MsgraphSession::new(SecretString::from("Bearer token"));
+        session.layer.probe = false;
 
-        (HttpHost::scripted(script, context), requests)
+        (HttpHost { app, session }, requests)
     }
     /// The code of the failure a watch meets arming on a mailbox, whose
     /// folder listing is answered `status` and `body`.

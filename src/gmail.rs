@@ -15,7 +15,6 @@
 //! outlives a lost session, the next one reading what moved meanwhile.
 
 use std::{
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,8 +23,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow};
+use io_free::run::Run;
 use io_gmail::v1::{
-    client::{GmailClient, GmailClientError},
+    client::{GmailRun, GmailSession},
     history_poll::GMAIL_HISTORY_POLL_MAX_PAGES,
     rest::{
         history::{GmailHistory, list::GmailHistoryListParams},
@@ -36,14 +36,14 @@ use io_gmail::v1::{
 use log::{debug, trace, warn};
 use mime::{codec::rfc2047, tree::field::address::parse_addresses};
 use pimalaya_config::secret::SecretResolver;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 
 use crate::{
-    config::{gmail::GmailConfig, proxy::ProxyConfig},
+    app::{App, AppView, net::SILENCE},
+    config::gmail::GmailConfig,
     error::{self, ErrorCode, GoogleAnswer, google_code},
     event::{ItemSummary, WatchDomain, WatchEvent},
     http::HttpHost,
-    net::SILENCE,
     poll,
 };
 
@@ -57,84 +57,51 @@ const UNREAD: &str = "UNREAD";
 const STARRED: &str = "STARRED";
 
 /// Carillon's HTTP host serving Gmail.
-pub type GmailHost = HttpHost<GmailContext>;
+pub type GmailHost<'a> = HttpHost<'a, GmailSession>;
 
-/// What io-gmail's client trait reads off the host.
-pub struct GmailContext {
-    /// The `Authorization` header value every request carries.
-    http_auth: SecretString,
-    /// The mailbox owner: `me` or an address.
-    user_id: String,
-}
-
-impl GmailClient for GmailHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GmailClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.context.user_id
-    }
-}
-
-/// Opens a host for the Gmail API, resolving the token through
-/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
-/// most. Nothing is sent yet.
-pub fn open(
+/// The view a Gmail session opens its connections with, its proxy
+/// password resolved through `resolver`, its reads looking at `shutdown`
+/// and waiting [`SILENCE`] at most.
+fn view(
     config: &GmailConfig,
     resolver: &mut SecretResolver,
     shutdown: &Arc<AtomicBool>,
-) -> Result<GmailHost> {
-    let alpn = config
-        .alpn
-        .clone()
-        .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let tls = config.tls.clone().into_tls(alpn.clone());
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-    let token = resolver.resolve(config.auth.token.clone())?;
-    let context = GmailContext {
-        http_auth: format!("Bearer {}", token.expose_secret()).into(),
-        user_id: config.user_id.clone().unwrap_or_else(|| String::from("me")),
-    };
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
+}
+
+/// Opens a host for the Gmail API on an app built from `view`, resolving
+/// the token through `resolver`. Nothing is sent yet.
+pub fn open<'a>(
+    view: &'a AppView,
+    config: &GmailConfig,
+    resolver: &mut SecretResolver,
+) -> Result<GmailHost<'a>> {
+    let mut app = App::from_view(view);
+    let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
+    let mut session = GmailSession::new(format!("Bearer {}", token.expose_secret()).into());
+
+    if let Some(user_id) = &config.user_id {
+        session.user_id = user_id.clone();
+    }
+
+    if let Some(alpn) = &config.alpn {
+        session.layer.alpn = alpn.clone();
+    }
 
     debug!("opening gmail connection");
 
-    let shutdown = shutdown.clone();
-    Ok(HttpHost::new(
-        tls,
-        proxy,
-        alpn,
-        shutdown,
-        Some(SILENCE),
-        context,
-    ))
-}
-
-/// `err`, the server's silence named above it when the host read timed
-/// out on it.
-fn silenced(host: &GmailHost, err: anyhow::Error) -> anyhow::Error {
-    match host.silent() {
-        Some(silent) => err.context(silent),
-        None => err,
-    }
+    Ok(HttpHost { app, session })
 }
 
 /// Opens the connection and resolves the label, which proves the
 /// transport, the token and that the label exists.
 pub fn probe(config: &GmailConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut client = open(config, resolver, &shutdown)?;
+    let view = view(config, resolver, &Arc::default())?;
+    let mut client = open(&view, config, resolver)?;
     let resolved = resolve_label(&mut client, &config.mailbox);
-    resolved.map_err(|err| silenced(&client, err))?;
+    resolved.map_err(|err| client.silenced(err))?;
 
     Ok(())
 }
@@ -157,9 +124,11 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let resolver = &mut SecretResolver::new();
+    let view = view(config, resolver, shutdown)?;
+    let mut client = open(&view, config, resolver)?;
     let armed = Watched::arm(&mut client, &config.mailbox, cursor.as_deref());
-    let mut watched = armed.map_err(|err| silenced(&client, err))?;
+    let mut watched = armed.map_err(|err| client.silenced(err))?;
     let mut wait = cursor.is_none();
 
     *cursor = Some(watched.history.clone());
@@ -175,10 +144,11 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new(), shutdown),
+            || open(&view, config, &mut SecretResolver::new()),
             |client| {
+                client.forget_silence();
                 let round = watched.round(client, resolve, &mut on_event);
-                round.map_err(|err| silenced(client, err))
+                round.map_err(|err| client.silenced(err))
             },
         )?;
 
@@ -265,10 +235,10 @@ impl Watched {
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
-            let page = match client.history_list(&params) {
+            let page = match client.app.gmail_history_list(&mut client.session, &params) {
                 Ok(page) => page,
                 // NOTE: a cursor older than Gmail keeps (about a week).
-                Err(GmailClientError::Send(err)) if err.is_history_expired() => {
+                Err(err) if err.is_history_expired() => {
                     warn!("gmail history expired, resuming from now");
                     return Ok(None);
                 }
@@ -360,7 +330,13 @@ impl Watched {
 /// Reads an arrival's envelope from its headers, or nothing when the
 /// message is already gone.
 fn summary(client: &mut GmailHost, id: &str) -> Option<ItemSummary> {
-    match client.message_get(id, GmailMessageFormat::Metadata, ENVELOPE_HEADERS) {
+    let format = GmailMessageFormat::Metadata;
+    let session = &mut client.session;
+
+    match client
+        .app
+        .gmail_message_get(session, id, format, ENVELOPE_HEADERS)
+    {
         Ok(message) => Some(summarize(&message)),
         Err(err) => {
             warn!("cannot read the envelope of gmail message `{id}`: {err}");
@@ -407,7 +383,8 @@ fn party(value: &str) -> (Option<String>, Option<String>) {
 
 /// Resolves a label by name, case-insensitively, or by id.
 fn resolve_label(client: &mut GmailHost, name: &str) -> Result<String> {
-    let listed = client.label_list().context("cannot list gmail labels")?;
+    let listed = client.app.gmail_label_list(&mut client.session);
+    let listed = listed.context("cannot list gmail labels")?;
 
     listed
         .labels
@@ -423,7 +400,8 @@ fn resolve_label(client: &mut GmailHost, name: &str) -> Result<String> {
 /// The history cursor as it stands now.
 fn current_history(client: &mut GmailHost) -> Result<String> {
     client
-        .profile_get()
+        .app
+        .gmail_profile_get(&mut client.session)
         .context("cannot read the gmail profile")?
         .history_id
         .filter(|id| !id.is_empty())
@@ -432,9 +410,7 @@ fn current_history(client: &mut GmailHost) -> Result<String> {
 
 /// The code of a Gmail refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GmailClientError::Send(GmailSendError::Api(err)) =
-        cause.downcast_ref::<GmailClientError>()?
-    else {
+    let GmailSendError::Api(err) = cause.downcast_ref::<GmailSendError>()? else {
         return None;
     };
 
@@ -452,28 +428,27 @@ mod tests {
     use std::sync::Mutex;
 
     use io_gmail::v1::rest::history::{GmailHistoryLabel, GmailHistoryMessage};
+    use secrecy::SecretString;
 
     use crate::{
         gmail::*,
-        http_script::{OK, answering},
+        http_script::{self, OK},
     };
 
     /// The requests a scripted host was written, one string each.
     type Requests = Arc<Mutex<Vec<String>>>;
 
-    fn client(bodies: &[&'static str]) -> (GmailHost, Requests) {
+    fn client(bodies: &[&'static str]) -> (GmailHost<'static>, Requests) {
         let answers: Vec<_> = bodies.iter().map(|body| (OK, *body)).collect();
         scripted(&answers)
     }
 
-    fn scripted(answers: &[(&'static str, &'static str)]) -> (GmailHost, Requests) {
-        let (script, requests) = answering(answers);
-        let context = GmailContext {
-            http_auth: SecretString::from("Bearer token"),
-            user_id: String::from("me"),
-        };
+    fn scripted(answers: &[(&'static str, &'static str)]) -> (GmailHost<'static>, Requests) {
+        let (app, requests) = http_script::app(answers);
+        let mut session = GmailSession::new(SecretString::from("Bearer token"));
+        session.layer.probe = false;
 
-        (HttpHost::scripted(script, context), requests)
+        (HttpHost { app, session }, requests)
     }
 
     /// The request line of every request written.

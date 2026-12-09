@@ -16,12 +16,16 @@ use io_sasl::{
     rfc7628::oauthbearer::SaslOauthbearerCreds, xoauth2::SaslXoauth2Creds,
 };
 use log::warn;
-use pimalaya_config::secret::{Secret, SecretResolver};
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    secret::Secret,
+};
 use rand::{RngExt, distr::Alphanumeric, rng};
+use secrecy::SecretString;
 use serde::Deserialize;
 
 use crate::{
-    config::{FlagHook, Hook, ItemHook, PollWatchConfig, proxy::ProxyConfig, tls::TlsConfig},
+    config::{FlagHook, Hook, ItemHook, PollWatchConfig},
     event::WatchEvent,
     hook::{self, HookCollection, Vocabulary},
 };
@@ -163,7 +167,7 @@ pub struct SaslAnonymousConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslLoginConfig {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub password: Secret,
 }
@@ -172,7 +176,7 @@ pub struct SaslLoginConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslPlainConfig {
     pub authzid: Option<String>,
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     #[serde(alias = "username")]
     pub authcid: String,
     #[serde(alias = "password")]
@@ -182,7 +186,7 @@ pub struct SaslPlainConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslOauthbearerConfig {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub token: Secret,
 }
@@ -190,7 +194,7 @@ pub struct SaslOauthbearerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslXoauth2Config {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub token: Secret,
 }
@@ -198,7 +202,7 @@ pub struct SaslXoauth2Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslScramSha256Config {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub password: Secret,
 }
@@ -207,38 +211,38 @@ impl SaslConfig {
     /// Resolves the SASL config into a runtime [`Sasl`].
     ///
     /// `host` and `port` come from the live server URL, and only
-    /// OAUTHBEARER uses them, echoed in its GS2 header. `resolver` spawns
-    /// each distinct credential command once.
+    /// OAUTHBEARER uses them, echoed in its GS2 header. `resolve` answers
+    /// the value of each credential.
     pub fn try_into_sasl(
         self,
         host: impl ToString,
         port: u16,
-        resolver: &mut SecretResolver,
+        mut resolve: impl FnMut(&Secret) -> Result<SecretString>,
     ) -> Result<Sasl> {
         Ok(match self {
             SaslConfig::Anonymous(c) => Sasl::Anonymous(SaslAnonymousCreds { message: c.message }),
             SaslConfig::Login(c) => Sasl::Login(SaslLoginCreds {
                 username: c.username,
-                password: resolver.resolve(c.password)?,
+                password: resolve(&c.password)?,
             }),
             SaslConfig::Plain(c) => Sasl::Plain(SaslPlainCreds {
                 authzid: c.authzid,
                 authcid: c.authcid,
-                passwd: resolver.resolve(c.passwd)?,
+                passwd: resolve(&c.passwd)?,
             }),
             SaslConfig::Oauthbearer(c) => Sasl::Oauthbearer(SaslOauthbearerCreds {
                 username: c.username,
                 host: host.to_string(),
                 port,
-                token: resolver.resolve(c.token)?,
+                token: resolve(&c.token)?,
             }),
             SaslConfig::Xoauth2(c) => Sasl::Xoauth2(SaslXoauth2Creds {
                 username: c.username,
-                token: resolver.resolve(c.token)?,
+                token: resolve(&c.token)?,
             }),
             SaslConfig::ScramSha256(c) => Sasl::ScramSha256(SaslScramCreds {
                 username: c.username,
-                password: resolver.resolve(c.password)?,
+                password: resolve(&c.password)?,
                 nonce: client_nonce(),
                 channel_binding: SaslGs2ChannelBinding::Unsupported,
             }),

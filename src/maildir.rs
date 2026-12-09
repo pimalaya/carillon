@@ -12,7 +12,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,23 +20,16 @@ use std::{
 };
 
 use anyhow::{Context, Error, Result};
-use io_free::{
-    buffer::ReadBufferNone,
-    fs::Fs,
-    pump::{Pump, PumpState},
-};
 use io_maildir::{
-    client::{MaildirClient, MaildirClientError},
-    entry::MaildirUnique,
+    client::{MaildirRun, MaildirSession, error::MaildirClientError},
     flag::{MaildirFlag, MaildirFlags},
-    maildir::{Maildir, SEPARATOR, load::MaildirLoadError},
+    maildir::{Maildir, load::MaildirLoadError},
     path::MaildirFsPath,
-    store::MaildirStore,
 };
 use log::{debug, trace};
-use pimalaya_stream::fs::FsHost;
 
 use crate::{
+    app::{self, App},
     config::maildir::MaildirConfig,
     error,
     event::{ItemSummary, WatchDomain, WatchEvent},
@@ -106,11 +98,11 @@ pub fn probe(config: &MaildirConfig, collection: &str) -> Result<()> {
     Ok(())
 }
 
-/// The filesystem of one Maildir store over carillon's own host:
-/// pimalaya-stream's [`FsHost`] answering io-maildir's requests.
+/// One Maildir store and the app its operations run on, io-free-hosts'
+/// file system module answering io-maildir's requests.
 struct MaildirHost {
-    store: MaildirStore,
-    fs: FsHost,
+    app: App<'static>,
+    session: MaildirSession,
 }
 
 impl MaildirHost {
@@ -119,51 +111,18 @@ impl MaildirHost {
     /// The info separator is the colon, and `;` on Windows, whose
     /// filesystems reserve the colon.
     fn new(root: impl Into<MaildirFsPath>) -> Self {
-        let separator = if cfg!(windows) { ';' } else { SEPARATOR };
-
         Self {
-            store: MaildirStore {
-                root: root.into(),
-                maildirpp: false,
-                separator,
-            },
-            fs: FsHost::new(),
+            app: app::boot(),
+            session: MaildirSession::new(root),
         }
-    }
-}
-
-impl MaildirClient for MaildirHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MaildirClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        MaildirClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        let mut pump = Pump::<Fs, _, _>::new(coroutine, ReadBufferNone::default());
-
-        let output = loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => self.fs.answer(request, answer),
-                PumpState::Complete(output) => break output,
-            }
-        };
-
-        Ok(output?)
-    }
-
-    fn store(&self) -> &MaildirStore {
-        &self.store
-    }
-
-    fn unique(&mut self) -> MaildirUnique {
-        MaildirUnique::draw()
     }
 }
 
 /// Lists the mailbox as message id to flag names.
 fn list(host: &mut MaildirHost, maildir: &Maildir) -> Result<BTreeMap<String, BTreeSet<String>>> {
     let entries = host
-        .entry_list(maildir)
+        .app
+        .maildir_entry_list(maildir)
         .context("cannot list maildir entries")?;
 
     let listed = entries
@@ -240,7 +199,7 @@ fn resolve(host: &mut MaildirHost, collection: &str) -> Result<Maildir> {
     // store's layout (dot-prefixed flat names under Maildir++, nested
     // directories otherwise) and turns a wrong name into an error rather
     // than a listing that stays empty forever.
-    match host.maildir_load(name) {
+    match host.app.maildir_load(&host.session, name) {
         Ok(maildir) => Ok(maildir),
         Err(err @ MaildirClientError::MaildirLoad(MaildirLoadError::NotDir(_))) => {
             let err = Error::new(err).context(format!("Cannot find maildir `{collection}`"));

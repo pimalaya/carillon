@@ -12,7 +12,6 @@
 //! the picture.
 
 use std::{
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -21,8 +20,9 @@ use std::{
 };
 
 use anyhow::{Context, Error, Result, anyhow};
+use io_free::run::Run;
 use io_gpeople::v1::{
-    client::{GpeopleClient, GpeopleClientError},
+    client::{GpeopleRun, GpeopleSession},
     rest::{
         contact_groups::{GpeopleGroupField, list::GpeopleContactGroupListParams},
         people::{
@@ -33,14 +33,14 @@ use io_gpeople::v1::{
 };
 use log::{debug, trace};
 use pimalaya_config::secret::SecretResolver;
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 
 use crate::{
-    config::{gpeople::GpeopleConfig, proxy::ProxyConfig},
+    app::{App, AppView, net::SILENCE},
+    config::gpeople::GpeopleConfig,
     error::{self, ErrorCode, GoogleAnswer, google_code},
     event::{ItemSummary, WatchDomain, WatchEvent},
     http::HttpHost,
-    net::SILENCE,
     picture::{self, Item, Known},
     poll,
 };
@@ -61,77 +61,47 @@ const GROUP_PREFIX: &str = "contactGroups/";
 const EVERY_CONTACT: &str = "contacts";
 
 /// Carillon's HTTP host serving the People API.
-pub type GpeopleHost = HttpHost<GpeopleContext>;
+pub type GpeopleHost<'a> = HttpHost<'a, GpeopleSession>;
 
-/// What io-gpeople's client trait reads off the host.
-pub struct GpeopleContext {
-    /// The `Authorization` header value every request carries.
-    http_auth: SecretString,
-}
-
-impl GpeopleClient for GpeopleHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GpeopleClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
-
-/// Opens a host for the People API, resolving the token through
-/// `resolver`, its reads looking at `shutdown` and waiting [`SILENCE`] at
-/// most. Nothing is sent yet.
-pub fn open(
+/// The view a People API session opens its connections with, its proxy
+/// password resolved through `resolver`, its reads looking at `shutdown`
+/// and waiting [`SILENCE`] at most.
+fn view(
     config: &GpeopleConfig,
     resolver: &mut SecretResolver,
     shutdown: &Arc<AtomicBool>,
-) -> Result<GpeopleHost> {
-    let alpn = config
-        .alpn
-        .clone()
-        .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let tls = config.tls.clone().into_tls(alpn.clone());
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-    let token = resolver.resolve(config.auth.token.clone())?;
-    let context = GpeopleContext {
-        http_auth: format!("Bearer {}", token.expose_secret()).into(),
-    };
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
+}
+
+/// Opens a host for the People API on an app built from `view`, resolving
+/// the token through `resolver`. Nothing is sent yet.
+pub fn open<'a>(
+    view: &'a AppView,
+    config: &GpeopleConfig,
+    resolver: &mut SecretResolver,
+) -> Result<GpeopleHost<'a>> {
+    let mut app = App::from_view(view);
+    let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
+    let mut session = GpeopleSession::new(format!("Bearer {}", token.expose_secret()).into());
+
+    if let Some(alpn) = &config.alpn {
+        session.layer.alpn = alpn.clone();
+    }
 
     debug!("opening gpeople connection");
 
-    let shutdown = shutdown.clone();
-    Ok(HttpHost::new(
-        tls,
-        proxy,
-        alpn,
-        shutdown,
-        Some(SILENCE),
-        context,
-    ))
-}
-
-/// `err`, the server's silence named above it when the host read timed
-/// out on it.
-fn silenced(host: &GpeopleHost, err: Error) -> Error {
-    match host.silent() {
-        Some(silent) => err.context(silent),
-        None => err,
-    }
+    Ok(HttpHost { app, session })
 }
 
 /// Opens the connection and resolves the group, which proves the
 /// transport, the token and that the group exists.
 pub fn probe(config: &GpeopleConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let mut client = open(config, resolver, &shutdown)?;
+    let view = view(config, resolver, &Arc::default())?;
+    let mut client = open(&view, config, resolver)?;
     let read = read_one(&mut client, &config.addressbook);
-    read.map_err(|err| silenced(&client, err))
+    read.map_err(|err| client.silenced(err))
 }
 
 /// Resolves the group `name` and, for every contact, reads one page.
@@ -144,7 +114,8 @@ fn read_one(client: &mut GpeopleHost, name: &str) -> Result<()> {
             ..Default::default()
         };
         client
-            .connection_list(PERSON_FIELDS, &params)
+            .app
+            .gpeople_connection_list(&mut client.session, PERSON_FIELDS, &params)
             .context("cannot list google contacts")?;
     }
 
@@ -164,9 +135,11 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
+    let resolver = &mut SecretResolver::new();
+    let view = view(config, resolver, shutdown)?;
+    let mut client = open(&view, config, resolver)?;
     let armed = Watched::arm(&mut client, &config.addressbook);
-    let mut watched = armed.map_err(|err| silenced(&client, err))?;
+    let mut watched = armed.map_err(|err| client.silenced(err))?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -177,10 +150,11 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(config, &mut SecretResolver::new(), shutdown),
+            || open(&view, config, &mut SecretResolver::new()),
             |client| {
+                client.forget_silence();
                 let round = watched.round(client, &mut on_event);
-                round.map_err(|err| silenced(client, err))
+                round.map_err(|err| client.silenced(err))
             },
         )?;
     }
@@ -341,7 +315,8 @@ fn list(client: &mut GpeopleHost, token: Option<&str>) -> Result<(Vec<GpeoplePer
             ..Default::default()
         };
         let page = client
-            .connection_list(PERSON_FIELDS, &params)
+            .app
+            .gpeople_connection_list(&mut client.session, PERSON_FIELDS, &params)
             .context("cannot list google contacts")?;
 
         persons.extend(page.connections);
@@ -374,7 +349,8 @@ fn resolve_group(client: &mut GpeopleHost, name: &str) -> Result<Option<String>>
             ..Default::default()
         };
         let page = client
-            .contact_group_list(&[GpeopleGroupField::Name], &params)
+            .app
+            .gpeople_contact_group_list(&mut client.session, &[GpeopleGroupField::Name], &params)
             .context("cannot list google contact groups")?;
 
         let found = page.contact_groups.into_iter().find(|group| {
@@ -408,17 +384,15 @@ fn resolve_group(client: &mut GpeopleHost, name: &str) -> Result<Option<String>>
 fn is_expired(err: &Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GpeopleClientError>(),
-            Some(GpeopleClientError::Send(send)) if send.status() == Some(410)
+            cause.downcast_ref::<GpeopleSendError>(),
+            Some(send) if send.status() == Some(410)
         )
     })
 }
 
 /// The code of a Google People refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let GpeopleClientError::Send(GpeopleSendError::Api(err)) =
-        cause.downcast_ref::<GpeopleClientError>()?
-    else {
+    let GpeopleSendError::Api(err) = cause.downcast_ref::<GpeopleSendError>()? else {
         return None;
     };
 
@@ -436,17 +410,17 @@ mod tests {
     use io_gpeople::v1::rest::people::{
         GpeopleContactGroupMembership, GpeopleMembership, GpeoplePersonMetadata,
     };
+    use secrecy::SecretString;
 
-    use crate::{gpeople::*, http_script::answering};
+    use crate::{gpeople::*, http_script};
 
     /// A People host on a network answering `answers`.
-    fn scripted(answers: &[(&str, &str)]) -> GpeopleHost {
-        let (script, _) = answering(answers);
-        let context = GpeopleContext {
-            http_auth: SecretString::from("Bearer token"),
-        };
+    fn scripted(answers: &[(&str, &str)]) -> GpeopleHost<'static> {
+        let (app, _) = http_script::app(answers);
+        let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
+        session.layer.probe = false;
 
-        HttpHost::scripted(script, context)
+        HttpHost { app, session }
     }
 
     /// The failure a watch meets arming on every contact, whose listing

@@ -15,7 +15,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    pin::pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,13 +24,14 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
+use io_free::run::Run;
 use io_http::coroutine::HttpSendError;
 use io_jmap::{
     calendars::calendar_event::{
         get::JmapCalendarEventGetOptions,
         query::{JmapCalendarEventFilter, JmapCalendarEventQueryOptions},
     },
-    client::{JmapClient, JmapClientError},
+    client::{JmapClientState, JmapRun, error::JmapClientError},
     rfc8620::{
         changes::JmapChangesOutput,
         error::JmapMethodError,
@@ -40,7 +40,6 @@ use io_jmap::{
             subscribe::{JmapEventSourceError, JmapEventSourceEvent, JmapEventSourceOptions},
         },
         send::JmapSendError,
-        session::JmapSession,
         session_get::JmapSessionGetError,
     },
     rfc8621::{
@@ -57,15 +56,15 @@ use io_jmap::{
     },
 };
 use log::{debug, trace, warn};
-use pimalaya_config::secret::SecretResolver;
+use pimalaya_config::secret::{Secret, SecretResolver};
 use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
+    app::{App, AppView},
     config::{
         jmap::{JmapAuthConfig, JmapConfig},
         parse_url,
-        proxy::ProxyConfig,
     },
     error::{self, ErrorCode},
     event::{ItemSummary, WatchDomain, WatchEvent},
@@ -87,103 +86,80 @@ const LISTINGS: usize = 3;
 const PINGS_MISSED: u64 = 3;
 
 /// Carillon's HTTP host serving JMAP.
-pub type JmapHost = HttpHost<JmapContext>;
+pub type JmapHost<'a> = HttpHost<'a, JmapClientState>;
 
-/// What io-jmap's client trait reads off the host.
-pub struct JmapContext {
-    /// The `Authorization` header value every request carries.
-    http_auth: SecretString,
-    /// The session the methods address, once read.
-    session: Option<Arc<JmapSession>>,
-}
-
-impl JmapClient for JmapHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, JmapClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        JmapClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn session(&self) -> Option<&Arc<JmapSession>> {
-        self.context.session.as_ref()
-    }
-
-    fn set_session(&mut self, session: Arc<JmapSession>) {
-        self.context.session = Some(session);
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
-
-/// Opens a JMAP session against the configured server, resolving its
-/// credential through `resolver`, so a caller opening several backends of
-/// one account spawns each distinct credential command once.
-pub fn open(config: &JmapConfig, resolver: &mut SecretResolver) -> Result<(JmapHost, Url)> {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    connect(config, resolver, &shutdown, Some(REQUEST_SILENCE))
-}
-
-/// Opens a session as [`open`] does, on a host whose reads see `shutdown`
-/// and wait `silence` at most.
-///
-/// A request waits [`REQUEST_SILENCE`] at most, which bounds a poll against a
-/// server that stopped answering, and so how long a Ctrl+C waits.
-fn connect(
+/// The view a JMAP session opens its connections with: the backend's TLS
+/// and proxy, the proxy password resolved through `resolver`, each read
+/// looking at `shutdown` and waiting [`REQUEST_SILENCE`] at most, which
+/// bounds a poll against a server that stopped answering, and so how long
+/// a Ctrl+C waits.
+fn view(
     config: &JmapConfig,
     resolver: &mut SecretResolver,
     shutdown: &Arc<AtomicBool>,
-    silence: Option<Duration>,
-) -> Result<(JmapHost, Url)> {
-    let alpn = config
-        .alpn
-        .clone()
-        .unwrap_or_else(|| vec![String::from("http/1.1")]);
-    let tls = config.tls.clone().into_tls(alpn.clone());
-
-    let url = parse_server(&config.server)?;
-    let context = JmapContext {
-        http_auth: http_auth(config.auth.clone(), resolver)?,
-        session: None,
-    };
-    let proxy = ProxyConfig::resolve(config.proxy.clone(), resolver)?;
-
-    let mut host = JmapHost::new(tls, proxy, alpn, shutdown.clone(), silence, context);
-
-    if let Err(err) = host.session_get(&url) {
-        return Err(silenced(&host, err.into()));
-    }
-
-    Ok((host, url))
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(
+        &config.tls,
+        proxy,
+        resolver,
+        shutdown,
+        Some(REQUEST_SILENCE),
+    )
 }
 
-/// `err`, the server's silence named above it when the host read timed
-/// out on it.
-fn silenced(host: &JmapHost, err: anyhow::Error) -> anyhow::Error {
-    match host.silent() {
-        Some(silent) => err.context(silent),
-        None => err,
+/// Opens a session and drops it, which is what `account check` needs,
+/// resolving its credential through `resolver`, so a caller opening
+/// several backends of one account spawns each distinct credential
+/// command once.
+pub fn probe(config: &JmapConfig, resolver: &mut SecretResolver) -> Result<()> {
+    let view = view(config, resolver, &Arc::default())?;
+    connect(&view, config, resolver)?;
+    Ok(())
+}
+
+/// Opens a session against the configured server on an app built from
+/// `view`, its credential resolved through `resolver`.
+fn connect<'a>(
+    view: &'a AppView,
+    config: &JmapConfig,
+    resolver: &mut SecretResolver,
+) -> Result<JmapHost<'a>> {
+    let url = parse_server(&config.server)?;
+    let mut app = App::from_view(view);
+    let http_auth = http_auth(&config.auth, |secret| {
+        Ok(app.run(|io| resolver.resolve(io, secret))?)
+    })?;
+
+    let mut session = JmapClientState::new(http_auth);
+
+    if let Some(alpn) = &config.alpn {
+        session.http.alpn = alpn.clone();
     }
+
+    let mut host = HttpHost { app, session };
+
+    if let Err(err) = host.app.jmap_session_get(&mut host.session, &url) {
+        return Err(host.silenced(err.into()));
+    }
+
+    Ok(host)
 }
 
 /// Renders the configuration as the `Authorization` header value io-jmap
-/// presents on every request.
-///
-/// `resolver` spawns each distinct credential command once, so a caller
-/// opening several backends of one account unlocks their store once.
-pub fn http_auth(config: JmapAuthConfig, resolver: &mut SecretResolver) -> Result<SecretString> {
+/// presents on every request, each secret's value answered by `resolve`.
+pub fn http_auth(
+    config: &JmapAuthConfig,
+    mut resolve: impl FnMut(&Secret) -> Result<SecretString>,
+) -> Result<SecretString> {
     Ok(match config {
-        JmapAuthConfig::Header(token) => resolver.resolve(token)?,
+        JmapAuthConfig::Header(token) => resolve(token)?,
         JmapAuthConfig::Bearer { token } => {
-            let token = resolver.resolve(token)?;
+            let token = resolve(token)?;
             format!("Bearer {}", token.expose_secret()).into()
         }
         JmapAuthConfig::Basic { username, password } => {
-            let credentials = format!("{username}:{}", resolver.resolve(password)?.expose_secret());
+            let credentials = format!("{username}:{}", resolve(password)?.expose_secret());
             let encoded = BASE64_STANDARD.encode(credentials.into_bytes());
             format!("Basic {encoded}").into()
         }
@@ -221,7 +197,9 @@ pub fn watch_poll(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let (mut client, mut watched) = arm(config, shutdown)?;
+    let resolver = &mut SecretResolver::new();
+    let view = view(config, resolver, shutdown)?;
+    let (mut client, mut watched) = arm(&view, config, resolver)?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -231,10 +209,10 @@ pub fn watch_poll(
 
         rounds(
             &mut client,
+            &view,
             config,
             &mut watched,
             resolve,
-            shutdown,
             &mut on_event,
         )?;
     }
@@ -260,12 +238,14 @@ pub fn watch_push(
     on_open: impl FnOnce(),
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
-    let (mut client, mut watched) = arm(config, shutdown)?;
+    let resolver = &mut SecretResolver::new();
+    let view = view(config, resolver, shutdown)?;
+    let (mut client, mut watched) = arm(&view, config, resolver)?;
     on_open();
     let mut last_event_id = None;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let news = subscribe(config, &watched, ping, &mut last_event_id, shutdown)?;
+        let news = subscribe(&view, config, &watched, ping, &mut last_event_id)?;
 
         if !news {
             continue;
@@ -273,57 +253,63 @@ pub fn watch_push(
 
         rounds(
             &mut client,
+            &view,
             config,
             &mut watched,
             resolve,
-            shutdown,
             &mut on_event,
         )?;
     }
 
     Ok(())
 }
-/// Opens the session and reads every configured collection as it stands.
-fn arm(config: &JmapConfig, shutdown: &Arc<AtomicBool>) -> Result<(JmapHost, Vec<Watched>)> {
-    let resolver = &mut SecretResolver::new();
-    let (mut client, _url) = connect(config, resolver, shutdown, Some(REQUEST_SILENCE))?;
+
+/// Opens the session on an app built from `view`, its credential
+/// resolved through `resolver`, and reads every configured collection as
+/// it stands.
+fn arm<'a>(
+    view: &'a AppView,
+    config: &JmapConfig,
+    resolver: &mut SecretResolver,
+) -> Result<(JmapHost<'a>, Vec<Watched>)> {
+    let mut client = connect(view, config, resolver)?;
     let mut watched = Vec::new();
 
     for (domain, collection) in config.collections() {
+        client.forget_silence();
         let armed = Watched::arm(&mut client, domain, collection.value);
-        watched.push(armed.map_err(|err| silenced(&client, err))?);
+        watched.push(armed.map_err(|err| client.silenced(err))?);
     }
 
     Ok((client, watched))
 }
 
 /// Runs one round per watched collection, each retried once on a fresh
-/// session ([`poll::retried`]), its credential resolved again.
-fn rounds(
-    client: &mut JmapHost,
+/// session ([`poll::retried`]) of `view`, its credential resolved again.
+fn rounds<'a>(
+    client: &mut JmapHost<'a>,
+    view: &'a AppView,
     config: &JmapConfig,
     watched: &mut [Watched],
     resolve: bool,
-    shutdown: &Arc<AtomicBool>,
     on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     for watched in watched {
         poll::retried(
             client,
-            shutdown,
-            || {
-                let resolver = &mut SecretResolver::new();
-                Ok(connect(config, resolver, shutdown, Some(REQUEST_SILENCE))?.0)
-            },
+            &view.shutdown,
+            || connect(view, config, &mut SecretResolver::new()),
             |client| {
+                client.forget_silence();
                 let round = watched.round(client, resolve, on_event);
-                round.map_err(|err| silenced(client, err))
+                round.map_err(|err| client.silenced(err))
             },
         )?;
     }
 
     Ok(())
 }
+
 /// One collection the watch holds a picture of, in one domain.
 struct Watched {
     /// What the collection holds, which picks the methods it is read
@@ -390,7 +376,8 @@ impl Watched {
         Ok(match self.domain {
             WatchDomain::Message => {
                 client
-                    .email_get(Vec::new(), get_options(false))
+                    .app
+                    .jmap_email_get(&mut client.session, Vec::new(), get_options(false))
                     .context("cannot read the email state")?
                     .new_state
             }
@@ -401,7 +388,8 @@ impl Watched {
                 };
 
                 client
-                    .contact_card_get(opts)
+                    .app
+                    .jmap_contact_card_get(&mut client.session, opts)
                     .context("cannot read the contact state")?
                     .new_state
             }
@@ -413,7 +401,8 @@ impl Watched {
                 };
 
                 client
-                    .calendar_event_get(opts)
+                    .app
+                    .jmap_calendar_event_get(&mut client.session, opts)
                     .context("cannot read the event state")?
                     .new_state
             }
@@ -623,13 +612,16 @@ impl Watched {
 
         Ok(match self.domain {
             WatchDomain::Message => client
-                .email_changes(state, Default::default())
+                .app
+                .jmap_email_changes(&mut client.session, state, Default::default())
                 .context("cannot read email changes")?,
             WatchDomain::Card => client
-                .contact_card_changes(state, Default::default())
+                .app
+                .jmap_contact_card_changes(&mut client.session, state, Default::default())
                 .context("cannot read contact changes")?,
             WatchDomain::Event | WatchDomain::Task => client
-                .calendar_event_changes(state, Default::default())
+                .app
+                .jmap_calendar_event_changes(&mut client.session, state, Default::default())
                 .context("cannot read event changes")?,
         })
     }
@@ -661,7 +653,8 @@ impl Watched {
 
         Ok(match self.domain {
             WatchDomain::Message => client
-                .email_get(ids, get_options(resolve))
+                .app
+                .jmap_email_get(&mut client.session, ids, get_options(resolve))
                 .context("cannot resolve changed emails")?
                 .emails
                 .into_iter()
@@ -681,7 +674,8 @@ impl Watched {
                 };
 
                 client
-                    .contact_card_get(opts)
+                    .app
+                    .jmap_contact_card_get(&mut client.session, opts)
                     .context("cannot resolve changed contacts")?
                     .cards
                     .into_iter()
@@ -702,7 +696,8 @@ impl Watched {
                 };
 
                 client
-                    .calendar_event_get(opts)
+                    .app
+                    .jmap_calendar_event_get(&mut client.session, opts)
                     .context("cannot resolve changed events")?
                     .events
                     .into_iter()
@@ -814,14 +809,14 @@ fn summarize(email: &JmapEmail) -> ItemSummary {
 /// The subscription opens a session of its own, its credential resolved
 /// again, and leaves the client's connection to the next round.
 fn subscribe(
+    view: &AppView,
     config: &JmapConfig,
     watched: &[Watched],
     ping: u64,
     last_event_id: &mut Option<String>,
-    shutdown: &Arc<AtomicBool>,
 ) -> Result<bool> {
     let resolver = &mut SecretResolver::new();
-    let (mut source, _url) = connect(config, resolver, shutdown, Some(REQUEST_SILENCE))?;
+    let mut source = connect(view, config, resolver)?;
     let types: Vec<&str> = watched.iter().map(Watched::type_name).collect();
     let opts = JmapEventSourceOptions {
         last_event_id: last_event_id.clone(),
@@ -832,12 +827,17 @@ fn subscribe(
         0 => None,
         ping => Some(Duration::from_secs(ping * PINGS_MISSED)),
     };
-    source.set_silence(silence);
+    source.app.modules.net.set_silence(silence);
+    source.forget_silence();
 
-    let opened = source.event_source_open(&types, ping, JmapCloseAfter::No, opts);
+    let close_after = JmapCloseAfter::No;
+    let session = &mut source.session;
+    let opened = source
+        .app
+        .jmap_event_source_open(session, &types, ping, close_after, opts);
     let mut stream = match opened {
         Ok(stream) => stream,
-        Err(_) if source.silent().is_some() => {
+        Err(_) if source.app.modules.net.silent().is_some() => {
             debug!("jmap event stream missed {PINGS_MISSED} pings before its head, reopening it");
             return Ok(false);
         }
@@ -845,11 +845,14 @@ fn subscribe(
             debug!("jmap event stream lost before its head, reopening it: {err}");
             return Ok(false);
         }
-        Err(err) => return Err(silenced(&source, err.into())),
+        Err(err) => return Err(source.silenced(err.into())),
     };
 
     loop {
-        match source.event_source_next(&mut stream) {
+        match source
+            .app
+            .jmap_event_source_next(&mut source.session, &mut stream)
+        {
             Ok(Some(JmapEventSourceEvent::Change(frame))) => {
                 trace!("jmap state change: {:?}", frame.change);
 
@@ -863,12 +866,12 @@ fn subscribe(
             }
             Ok(Some(JmapEventSourceEvent::Ping)) => continue,
             Ok(None) => return Ok(false),
-            Err(_) if shutdown.load(Ordering::SeqCst) => return Ok(false),
-            Err(_) if source.silent().is_some() => {
+            Err(_) if view.shutdown.load(Ordering::SeqCst) => return Ok(false),
+            Err(_) if source.app.modules.net.silent().is_some() => {
                 debug!("jmap event stream missed {PINGS_MISSED} pings, reopening it");
                 return Ok(false);
             }
-            Err(err) => return Err(silenced(&source, err.into())),
+            Err(err) => return Err(source.silenced(err.into())),
         }
     }
 }
@@ -941,7 +944,8 @@ fn baseline_mailbox(client: &mut JmapHost, mailbox_id: &str) -> Result<Known> {
         };
 
         let listed = client
-            .email_query(opts)
+            .app
+            .jmap_email_query(&mut client.session, opts)
             .context("cannot list the watched mailbox")?;
 
         Ok(Page {
@@ -972,7 +976,8 @@ fn baseline_addressbook(client: &mut JmapHost, addressbook_id: &str) -> Result<K
         };
 
         let listed = client
-            .contact_card_query(opts)
+            .app
+            .jmap_contact_card_query(&mut client.session, opts)
             .context("cannot list the watched addressbook")?;
 
         Ok(Page {
@@ -1003,7 +1008,8 @@ fn baseline_calendar(client: &mut JmapHost, calendar_id: &str) -> Result<Known> 
         };
 
         let listed = client
-            .calendar_event_query(opts)
+            .app
+            .jmap_calendar_event_query(&mut client.session, opts)
             .context("cannot list the watched calendar")?;
 
         Ok(Page {
@@ -1067,7 +1073,9 @@ fn baseline(
 /// `maxObjectsInGet` (RFC 8620 §2), [`PAGE`] at most.
 fn get_limit(client: &JmapHost) -> u64 {
     client
-        .session()
+        .session
+        .session
+        .as_ref()
         .and_then(|session| session.core_capability().max_objects_in_get)
         .unwrap_or(PAGE)
         .clamp(1, PAGE)
@@ -1080,7 +1088,8 @@ fn get_limit(client: &JmapHost) -> u64 {
 /// another language.
 fn resolve_mailbox(client: &mut JmapHost, mailbox: &str) -> Result<String> {
     let listed = client
-        .mailbox_get(Default::default())
+        .app
+        .jmap_mailbox_get(&mut client.session, Default::default())
         .context("cannot list mailboxes")?;
 
     let by_name = listed.mailboxes.iter().find(|candidate| {
@@ -1108,7 +1117,8 @@ fn resolve_mailbox(client: &mut JmapHost, mailbox: &str) -> Result<String> {
 /// Resolves an addressbook, by name case-insensitively or by id.
 fn resolve_addressbook(client: &mut JmapHost, addressbook: &str) -> Result<String> {
     let listed = client
-        .address_book_get(Default::default())
+        .app
+        .jmap_address_book_get(&mut client.session, Default::default())
         .context("cannot list addressbooks")?;
 
     listed
@@ -1125,7 +1135,8 @@ fn resolve_addressbook(client: &mut JmapHost, addressbook: &str) -> Result<Strin
 /// Resolves a calendar, by name case-insensitively or by id.
 fn resolve_calendar(client: &mut JmapHost, calendar: &str) -> Result<String> {
     let listed = client
-        .calendar_get(Default::default())
+        .app
+        .jmap_calendar_get(&mut client.session, Default::default())
         .context("cannot list calendars")?;
 
     listed
@@ -1403,7 +1414,7 @@ mod tests {
         ))
         .unwrap();
 
-        open(&config, &mut SecretResolver::new()).err().unwrap()
+        probe(&config, &mut SecretResolver::new()).err().unwrap()
     }
 
     #[test]
@@ -1718,6 +1729,13 @@ mod tests {
         })
     }
 
+    /// The view of a session of `config`, its reads looking at `shutdown`,
+    /// leaked so that a host built from it outlives the helper building it.
+    fn leaked(config: &JmapConfig, shutdown: &Arc<AtomicBool>) -> &'static AppView {
+        let view = view(config, &mut SecretResolver::new(), shutdown).unwrap();
+        Box::leak(Box::new(view))
+    }
+
     /// An account on [`serve`] whose token command reads `token`.
     fn on_mock(addr: SocketAddr, token: &Path) -> JmapConfig {
         toml::from_str(&format!(
@@ -1729,7 +1747,7 @@ mod tests {
     }
 
     /// A session opened on [`serve`] answering from `mock`, its token `T1`.
-    fn opened(mock: Mock) -> (JmapHost, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
+    fn opened(mock: Mock) -> (JmapHost<'static>, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         fs::write(&token, "T1").unwrap();
@@ -1739,14 +1757,15 @@ mod tests {
         }));
 
         let config = on_mock(serve(mock.clone()), &token);
-        let (client, _url) = open(&config, &mut SecretResolver::new()).unwrap();
+        let view = leaked(&config, &Arc::default());
+        let client = connect(view, &config, &mut SecretResolver::new()).unwrap();
 
         (client, config, mock, dir)
     }
 
     /// A session opened on `T1`, the server then taking `T2` alone, as a
     /// token rotating while the watch holds it.
-    fn expired() -> (JmapHost, JmapConfig, TempDir) {
+    fn expired() -> (JmapHost<'static>, JmapConfig, TempDir) {
         let held = Mock {
             held: 1,
             ..Default::default()
@@ -1768,10 +1787,10 @@ mod tests {
 
         let round = rounds(
             &mut client,
+            leaked(&config, &shutdown),
             &config,
             &mut watched,
             false,
-            &shutdown,
             &mut |_, _| (),
         );
 
@@ -1785,7 +1804,13 @@ mod tests {
         watched.state = String::from("s1");
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let news = subscribe(&config, &[watched], 0, &mut None, &shutdown);
+        let news = subscribe(
+            leaked(&config, &shutdown),
+            &config,
+            &[watched],
+            0,
+            &mut None,
+        );
 
         assert!(news.unwrap());
     }
@@ -1872,7 +1897,13 @@ mod tests {
             let mut watched = watched(WatchDomain::Message);
             watched.state = String::from("s1");
             let shutdown = Arc::new(AtomicBool::new(false));
-            let news = subscribe(&config, &[watched], 1, &mut None, &shutdown);
+            let news = subscribe(
+                leaked(&config, &shutdown),
+                &config,
+                &[watched],
+                1,
+                &mut None,
+            );
             sent.send(news.map_err(|err| err.to_string())).unwrap();
         });
 
@@ -1889,12 +1920,12 @@ mod tests {
             silent_api: true,
             ..Default::default()
         };
-        let (mut client, _config, _mock, _dir) = opened(silent);
         let (sent, got) = mpsc::channel();
 
         thread::spawn(move || {
+            let (mut client, _config, _mock, _dir) = opened(silent);
             let armed = Watched::arm(&mut client, WatchDomain::Message, "INBOX");
-            let armed = armed.map_err(|err| format!("{:#}", silenced(&client, err)));
+            let armed = armed.map_err(|err| format!("{:#}", client.silenced(err)));
             sent.send(armed.map(drop)).unwrap();
         });
 
@@ -1916,7 +1947,13 @@ mod tests {
         watched.state = String::from("s1");
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let news = subscribe(&config, &[watched], 1, &mut None, &shutdown);
+        let news = subscribe(
+            leaked(&config, &shutdown),
+            &config,
+            &[watched],
+            1,
+            &mut None,
+        );
         assert!(!news.unwrap());
     }
 
@@ -1937,7 +1974,13 @@ mod tests {
         thread::spawn(move || {
             let mut watched = watched(WatchDomain::Message);
             watched.state = String::from("s1");
-            let news = subscribe(&config, &[watched], 3, &mut None, &shutdown);
+            let news = subscribe(
+                leaked(&config, &shutdown),
+                &config,
+                &[watched],
+                3,
+                &mut None,
+            );
             sent.send(news.map_err(|err| err.to_string())).unwrap();
         });
 
@@ -1970,10 +2013,10 @@ mod tests {
         for _ in 0..2 {
             rounds(
                 &mut client,
+                leaked(&config, &shutdown),
                 &config,
                 &mut watched,
                 false,
-                &shutdown,
                 &mut |event, _| events.push(event),
             )
             .unwrap();

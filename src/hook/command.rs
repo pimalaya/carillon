@@ -305,7 +305,9 @@ fn start(state: &mut State, key: String, mut pending: VecDeque<(HookJob, Report)
 /// Spawns `job` with no stdin, its stdout on carillon's stderr and its
 /// variables in its environment.
 fn spawn(job: &HookJob) -> io::Result<Child> {
-    let mut command = job.command.to_command();
+    let argv = job.command.argv();
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]);
     command
         .envs(job.vars.iter().map(|(name, value)| (*name, value.as_str())))
         .stdin(Stdio::null())

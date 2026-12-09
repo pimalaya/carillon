@@ -28,7 +28,7 @@ pub struct PimdirConfig {
     #[serde(default)]
     pub addressbook: Option<String>,
     /// The directory holding the store, which its owner keeps in sync.
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_path")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub root: PathBuf,
     /// The account of the store the collections are grouped under (pimdir
     /// STORAGE §9.2), for a store several accounts share.
