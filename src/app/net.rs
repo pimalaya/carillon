@@ -15,7 +15,10 @@ use std::{
     error::Error,
     fmt,
     future::Future,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -61,14 +64,14 @@ pub const SLICE: Duration = Duration::from_millis(100);
 
 /// The network of one app: its sockets, its shutdown flag and how long
 /// its server may stay silent.
-pub struct AppNet<'a> {
-    host: AppNetHost<'a>,
-    shutdown: &'a AtomicBool,
+pub struct AppNet {
+    host: AppNetHost,
+    shutdown: Arc<AtomicBool>,
     silence: Option<Duration>,
     silent: Option<Duration>,
 }
 
-impl AppNet<'_> {
+impl AppNet {
     /// Lets a read asking no deadline wait `silence` at most from now on,
     /// for ever when `None`.
     #[cfg(feature = "jmap")]
@@ -140,14 +143,14 @@ impl AppNet<'_> {
 
 /// Built from the [`AppView`]: its network settings, its silence and its
 /// shutdown flag.
-impl<'a> app::Module<'a> for AppNet<'a> {
+impl app::Module<'_> for AppNet {
     type Vocab = Net;
-    type View = &'a AppView;
+    type View = Arc<AppView>;
 
-    fn new(view: &'a AppView) -> Self {
+    fn new(view: Arc<AppView>) -> Self {
         Self {
-            host: AppNetHost::Std(NetHostStd::new(&view.net)),
-            shutdown: &view.shutdown,
+            host: AppNetHost::Std(NetHostStd::new(view.net.clone())),
+            shutdown: view.shutdown.clone(),
             silence: view.silence,
             silent: None,
         }
@@ -156,7 +159,7 @@ impl<'a> app::Module<'a> for AppNet<'a> {
 
 /// Serves io-free's network group as io-free-hosts' module does, a read
 /// asking no zero timeout in slices.
-impl<'a, V> Serve<Net, V> for AppNet<'a>
+impl<V> Serve<Net, V> for AppNet
 where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<EnvGet>,
 {
@@ -198,7 +201,7 @@ where
         &self,
         io: Io<V>,
         ask: NetYield,
-    ) -> Result<impl Future<Output = <V as Vocab>::Output<'static>> + use<'a, V>, NetYield> {
+    ) -> Result<impl Future<Output = <V as Vocab>::Output<'static>> + use<V>, NetYield> {
         match &self.host {
             AppNetHost::Std(host) => host.front(io, ask),
             #[cfg(all(test, api))]
@@ -208,7 +211,7 @@ where
 }
 
 /// The module `app!` reads.
-pub type Module<'a> = AppNet<'a>;
+pub type Module<'a> = AppNet;
 
 /// Its slot.
 pub type Slot = slot::Net;
@@ -226,9 +229,9 @@ impl fmt::Display for NetSilent {
 impl Error for NetSilent {}
 
 /// What answers the network: sockets, or a script in a test.
-enum AppNetHost<'a> {
+enum AppNetHost {
     /// io-free-hosts' module, over real sockets.
-    Std(NetHostStd<'a>),
+    Std(NetHostStd),
     /// A script answering canned responses.
     #[cfg(all(test, api))]
     Script(Script),
@@ -280,7 +283,10 @@ mod tests {
             ..AppView::default()
         };
 
-        let profile = view.net.profiles.get_mut(&NetProfile::default()).unwrap();
+        let profile = Arc::make_mut(&mut view.net)
+            .profiles
+            .get_mut(&NetProfile::default())
+            .unwrap();
         profile.proxy = NetProxy::None;
         view
     }
@@ -311,7 +317,7 @@ mod tests {
     fn a_read_waits_through_its_slices() {
         let port = peer(SLICE * 3, b"hello");
         let view = view(Some(Duration::from_secs(5)));
-        let mut app = App::from_view(&view);
+        let mut app = App::from_view(view);
 
         let read = read_once(&mut app, port, None);
         assert_eq!(b"hello".to_vec(), read.unwrap());
@@ -324,7 +330,7 @@ mod tests {
     fn a_silent_peer_fails_the_read_at_its_silence() {
         let port = peer(Duration::from_secs(10), b"");
         let view = view(Some(SLICE * 3));
-        let mut app = App::from_view(&view);
+        let mut app = App::from_view(view);
         let started = Instant::now();
 
         let read = read_once(&mut app, port, None);
@@ -341,7 +347,7 @@ mod tests {
     fn a_read_asking_a_timeout_is_no_silence() {
         let port = peer(Duration::from_secs(10), b"");
         let view = view(None);
-        let mut app = App::from_view(&view);
+        let mut app = App::from_view(view);
 
         let read = read_once(&mut app, port, Some(SLICE * 2));
         assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
@@ -355,7 +361,7 @@ mod tests {
         let port = peer(Duration::from_secs(10), b"");
         let view = view(None);
         let shutdown = view.shutdown.clone();
-        let mut app = App::from_view(&view);
+        let mut app = App::from_view(view);
 
         thread::spawn(move || {
             thread::sleep(SLICE * 2);
@@ -374,7 +380,7 @@ mod tests {
     fn zero_timeout_reads_wait_for_nothing() {
         let port = peer(Duration::from_secs(10), b"");
         let view = view(Some(Duration::from_secs(5)));
-        let mut app = App::from_view(&view);
+        let mut app = App::from_view(view);
 
         let (timed_out, elapsed) = app.run(|io| async move {
             let handle = io.connect(endpoint(port), NetProfile::default());
@@ -429,8 +435,8 @@ mod tests {
     fn a_connect_never_completed_fails_at_the_deadline() {
         let (port, _listener, _queued) = full();
         let mut view = view(None);
-        view.net.connect_timeout = Some(Duration::from_millis(300));
-        let mut app = App::from_view(&view);
+        Arc::make_mut(&mut view.net).connect_timeout = Some(Duration::from_millis(300));
+        let mut app = App::from_view(view);
 
         let started = Instant::now();
         let connected = app.run(|io| io.connect(endpoint(port), NetProfile::default()));
@@ -450,8 +456,8 @@ mod tests {
 
         thread::spawn(move || {
             let mut view = view(None);
-            view.net.write_timeout = Some(Duration::from_millis(300));
-            let mut app = App::from_view(&view);
+            Arc::make_mut(&mut view.net).write_timeout = Some(Duration::from_millis(300));
+            let mut app = App::from_view(view);
 
             let written = app.run(|io| async move {
                 let handle = io.connect(endpoint(port), NetProfile::default()).await?;
@@ -471,7 +477,7 @@ mod tests {
     fn a_zero_timeout_read_takes_what_is_there() {
         let port = peer(Duration::ZERO, b"hello");
         let view = view(None);
-        let mut app = App::from_view(&view);
+        let mut app = App::from_view(view);
 
         let read = app.run(|io| async move {
             let handle = io.connect(endpoint(port), NetProfile::default()).await?;

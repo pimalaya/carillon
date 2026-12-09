@@ -7,9 +7,9 @@
 //! closed opened again, no redirect followed by itself) and the
 //! credential.
 //!
-//! A host is built per connection from the view of its backend, and a
-//! fresh one replaces it with a fresh credential, its app closing the old
-//! connections as it drops.
+//! A host is built per connection from a view of its backend, and a fresh
+//! one replaces it with a fresh credential and proxy password, its app
+//! closing the old connections as it drops.
 
 use anyhow::Error;
 
@@ -17,14 +17,14 @@ use crate::app::App;
 
 /// The app of one HTTP session, beside the `session` its library's
 /// commands are lent.
-pub struct HttpHost<'a, S> {
+pub struct HttpHost<S> {
     /// The app the commands run on.
-    pub app: App<'a>,
+    pub app: App<'static>,
     /// What the commands are lent: the layer, the credential, the session.
     pub session: S,
 }
 
-impl<S> HttpHost<'_, S> {
+impl<S> HttpHost<S> {
     /// Forgets the silence an earlier request failed on, before the
     /// requests whose failure [`Self::silenced`] labels.
     pub fn forget_silence(&mut self) {
@@ -105,7 +105,7 @@ mod tests {
                         Content-Length: 0\r\n\r\n";
         let (url, seen) = serve(response);
         let view = AppView::default();
-        let app = App::from_view(&view);
+        let app = App::from_view(view);
         let mut host = HttpHost {
             app,
             session: HttpLayer::default(),
@@ -131,7 +131,7 @@ mod tests {
             silence: Some(SLICE * 2),
             ..AppView::default()
         };
-        let app = App::from_view(&view);
+        let app = App::from_view(view);
         let mut host = HttpHost {
             app,
             session: HttpLayer::default(),

@@ -9,8 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - Carillon runs every protocol library of the family on hosts of its own, none of their blocking clients left in the binary. A read looks at a requested shutdown every second on every backend, so Ctrl+C now ends a JMAP, Microsoft Graph or Google request in flight within a second, where it took up to 5 or 60 seconds.
-- Changed the hosts to one io-free catalogue (`app!`) of io-free-hosts' modules, network, files, environment, programs and notifications, which each session builds from its backend's TLS and proxy tables: the configuration loads as an I/O-free coroutine of pimalaya-config, secret commands run through the process module (the terminal still lent to them), hook notifications go through the notify module. Keys, locations, layering, messages, codes and exit statuses are unchanged; a `-c` path that is not UTF-8 is read with its invalid bytes replaced.
-- Changed the proxy password of a backend to be resolved once per session, with its TLS and proxy tables, where every connection the session opened (a round retried, a JMAP event stream, the IMAP resolver) ran its command again. The account's own credential is still resolved for each connection.
+- Changed the hosts to one io-free catalogue (`app!`) of io-free-hosts' modules, network, files, environment, programs and notifications, which each session builds from its backend's TLS and proxy tables: the configuration loads as an I/O-free coroutine of pimalaya-config, secret commands run through the process module (the terminal still lent to them), hook notifications go through the notify module. Keys, locations, layering, messages, codes and exit statuses are unchanged.
 - Changed the hook notifications on Linux and the BSDs to go through libdbus (io-free-hosts' `notify-dbus`, `vendored` building it from source), macOS and Windows keeping their native notification centres through notify-rust.
 - Opening a connection, its TLS handshake and each write are bounded at one minute, where a server accepting and never answering held a session, and a Ctrl+C, until TCP gave up.
 - The HTTP backends keep one connection per origin. JMAP follows the origins its session names; an idle connection the server closed is opened again before the next request, a `GET`, `PROPFIND` or `REPORT` lost on a reused connection sent again once, a `POST` never.
@@ -20,10 +19,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Error texts read one level per message; codes and exit statuses are unchanged.
 - The TLS features forward to io-free-hosts alone, and `vendored` to io-free-hosts and io-pimdir.
 - The minimum Rust version is 1.92.
-
-### Removed
-
-- Removed the sound the notification of an `AUDIO` alarm asked for (the freedesktop `alarm-clock-elapsed`): io-free's notification request carries a summary and a body only. No configuration key moves; `$action` still reads `audio`, so an `on-alarm-trigger` command can play one.
 
 ### Fixed
 

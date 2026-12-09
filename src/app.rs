@@ -5,15 +5,18 @@
 //! which the configuration loader and the secret commands ask, the notify
 //! module the hooks show their notifications through, and, in a build
 //! with a network backend, carillon's own [`net`] module. IMAP adds the
-//! [`time`] module its watch sleeps on, io-imap's tags and the [`watch`]
+//! [`time`] module its watch sleeps on, io-imap's tags, io-free-hosts'
+//! random module its SCRAM client nonce is drawn from and the [`watch`]
 //! module its changes reach.
 //!
 //! An [`App`] is built from an [`AppView`]: one backend's TLS and proxy
 //! tables as its network profile, the silence its reads wait at most and
-//! the shutdown they look at. A session builds one per connection from
-//! the view of its backend, its thread being its worker; [`boot`] builds
-//! one from a default view, for what reaches no network (the loader, the
-//! secret commands, the notifications, Maildir).
+//! the shutdown they look at. A session builds a view and its app per
+//! connection, the proxy password resolved again with the credential,
+//! its thread being its worker; [`boot`] builds one from a default view,
+//! for what reaches no network (the loader, the secret commands, the
+//! notifications, Maildir). The modules share the view, so an app
+//! borrows none.
 //!
 //! With the `notify` cargo feature, `notify` names the libdbus module on
 //! Linux and the BSDs, the notify-rust one on macOS and Windows (their own
@@ -40,7 +43,7 @@ use anyhow::Result;
 #[cfg(network)]
 use io_free::{net::connect::NetProfile, run::Run};
 #[cfg(network)]
-use io_free_hosts::net::view::NetView;
+use io_free_hosts::net::{proxy::NetProxy, view::NetView};
 #[cfg(all(
     feature = "notify",
     not(any(target_os = "macos", target_os = "windows"))
@@ -68,6 +71,7 @@ io_free::app! {
     notify: crate::app::notify;
     time: crate::app::time;
     tag: io_imap::tag;
+    random: io_free_hosts::random;
     watch: crate::app::watch;
 }
 
@@ -90,7 +94,7 @@ io_free::app! {
 
 /// The view [`boot`] builds its apps from.
 #[cfg(network)]
-static BOOT: LazyLock<AppView> = LazyLock::new(AppView::default);
+static BOOT: LazyLock<Arc<AppView>> = LazyLock::new(Arc::default);
 
 /// What an [`App`] is built from: the network settings of one backend,
 /// how long its server may stay silent, and the shutdown its waits look
@@ -100,7 +104,7 @@ static BOOT: LazyLock<AppView> = LazyLock::new(AppView::default);
 pub struct AppView {
     /// The backend's TLS and proxy as profile 0, a connect and a write
     /// bounded at [`NET_TIMEOUT`].
-    pub net: NetView,
+    pub net: Arc<NetView>,
     /// How long a read asking no deadline waits at most, for ever when
     /// `None`.
     pub silence: Option<Duration>,
@@ -110,9 +114,10 @@ pub struct AppView {
 
 #[cfg(network)]
 impl AppView {
-    /// The view of a backend reading `tls` and `proxy`, its proxy password
-    /// resolved through `resolver`, its reads waiting `silence` at most and
-    /// looking at `shutdown`.
+    /// The view of one connection of a backend reading `tls` and `proxy`,
+    /// its reads waiting `silence` at most and looking at `shutdown`. The
+    /// proxy password is resolved through `resolver` once the URL parses
+    /// and a username goes with it: a table refused runs no command.
     pub fn new(
         tls: &TlsConfig,
         proxy: Option<&ProxyConfig>,
@@ -120,17 +125,21 @@ impl AppView {
         shutdown: &Arc<AtomicBool>,
         silence: Option<Duration>,
     ) -> Result<Self> {
-        if let Some(password) = proxy.and_then(|proxy| proxy.password.as_ref()) {
+        if let Some(proxy) = proxy
+            && let Some(password) = &proxy.password
+            && proxy.username.is_some()
+            && NetProxy::from_url(&proxy.url).is_ok()
+        {
             boot().run(|io| resolver.resolve(io, password))?;
         }
 
         let profile = profile_view(tls, proxy, resolver)?;
 
         Ok(Self {
-            net: NetView {
+            net: Arc::new(NetView {
                 profiles: BTreeMap::from([(NetProfile::default(), profile)]),
                 ..net_view()
-            },
+            }),
             silence,
             shutdown: shutdown.clone(),
         })
@@ -141,26 +150,31 @@ impl AppView {
 impl Default for AppView {
     fn default() -> Self {
         Self {
-            net: net_view(),
+            net: Arc::new(net_view()),
             silence: None,
             shutdown: Arc::default(),
         }
     }
 }
 
+/// What [`App::new`] takes: one shared view, which each module needing it
+/// clones.
 #[cfg(network)]
-impl AsRef<AppView> for AppView {
-    fn as_ref(&self) -> &AppView {
-        self
+struct AppShared(Arc<AppView>);
+
+#[cfg(network)]
+impl AsRef<Arc<AppView>> for AppShared {
+    fn as_ref(&self) -> &Arc<AppView> {
+        &self.0
     }
 }
 
-impl<'a> App<'a> {
+impl App<'_> {
     /// Builds the modules from `view`, the terminal lent to a secret
     /// command so that it can prompt.
     #[cfg(network)]
-    pub fn from_view(view: &'a AppView) -> Self {
-        let mut app = Self::new(view);
+    pub fn from_view(view: impl Into<Arc<AppView>>) -> Self {
+        let mut app = Self::new(&AppShared(view.into()));
         app.modules.process.terminal = true;
         app
     }
@@ -170,7 +184,7 @@ impl<'a> App<'a> {
 /// lent to a secret command.
 pub fn boot() -> App<'static> {
     #[cfg(network)]
-    let app = App::from_view(&BOOT);
+    let app = App::from_view(BOOT.clone());
 
     #[cfg(not(network))]
     let app = {

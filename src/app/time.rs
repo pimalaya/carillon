@@ -21,34 +21,34 @@ use io_free::{
 use crate::{app::AppView, poll};
 
 /// The clock and the sleeps of an app.
-pub struct AppTime<'a> {
+pub struct AppTime {
     origin: Instant,
-    shutdown: &'a Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
 }
 
 /// Built from the [`AppView`]'s shutdown flag, its clock starting then.
-impl<'a> app::Module<'a> for AppTime<'a> {
+impl app::Module<'_> for AppTime {
     type Vocab = Time;
-    type View = &'a AppView;
+    type View = Arc<AppView>;
 
-    fn new(view: &'a AppView) -> Self {
+    fn new(view: Arc<AppView>) -> Self {
         Self {
             origin: Instant::now(),
-            shutdown: &view.shutdown,
+            shutdown: view.shutdown.clone(),
         }
     }
 }
 
 /// Serves io-free's time group, a sleep ending early at a shutdown with
 /// [`TimeInterrupted`].
-impl<V: TimeIo> Serve<Time, V> for AppTime<'_> {
+impl<V: TimeIo> Serve<Time, V> for AppTime {
     fn serve<B: HostBuffers>(&mut self, ask: TimeYield, answer: Answer<'_, V, B>) {
         match ask {
             TimeYield::Now(()) => {
                 answer.reply(<V as Yields<TimeNow>>::reply(self.origin.elapsed()));
             }
             TimeYield::Sleep(duration) => {
-                let slept = match poll::sleep(duration, self.shutdown) {
+                let slept = match poll::sleep(duration, &self.shutdown) {
                     true => Ok(()),
                     false => Err(TimeInterrupted),
                 };
@@ -60,7 +60,7 @@ impl<V: TimeIo> Serve<Time, V> for AppTime<'_> {
 }
 
 /// The module `app!` reads.
-pub type Module<'a> = AppTime<'a>;
+pub type Module<'a> = AppTime;
 
 /// Its slot.
 pub type Slot = slot::Time;

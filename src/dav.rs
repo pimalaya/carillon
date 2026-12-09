@@ -145,9 +145,9 @@ pub enum DavHome {
 /// The connections of one DAV session, over carillon's HTTP host, its
 /// session what every request carries: the base URL, the credential and
 /// the `User-Agent`.
-pub type DavClient<'a> = HttpHost<'a, WebdavSession>;
+pub type DavClient = HttpHost<WebdavSession>;
 
-/// The view a DAV session opens its connections with, its proxy password
+/// The view a DAV session opens a connection with, its proxy password
 /// resolved through `resolver`: each read looks at `shutdown` every
 /// second, and a request fails once the server sent nothing for
 /// [`SILENCE`], rather than holding the thread until TCP gives up.
@@ -159,18 +159,18 @@ fn view(
     AppView::new(config.tls, config.proxy, resolver, shutdown, Some(SILENCE))
 }
 
-/// Opens the connections to the configured server on an app built from
-/// `view`, resolving its credential through `resolver`, so a caller
-/// opening several backends of one account spawns each distinct
-/// credential command once.
+/// Opens the connections to the configured server on an app of its own,
+/// its reads looking at `shutdown`, resolving its proxy password, then
+/// its credential, through `resolver`, so a caller opening several
+/// backends of one account spawns each distinct command once.
 ///
 /// Nothing is sent yet. A pinned home set is what the connections open
 /// on, `server` left unread.
-pub fn open<'a>(
-    view: &'a AppView,
+pub fn open(
     config: DavServer<'_>,
     resolver: &mut SecretResolver,
-) -> Result<DavClient<'a>> {
+    shutdown: &Arc<AtomicBool>,
+) -> Result<DavClient> {
     let url = match (config.home, config.server) {
         (Some(home), _) => home.clone(),
         (None, Some(server)) => {
@@ -188,7 +188,7 @@ pub fn open<'a>(
         bail!("Unsupported DAV scheme `{scheme}`, expected http or https");
     }
 
-    let mut app = App::from_view(view);
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
     let http_auth = auth(config.auth, |secret| {
         Ok(app.run(|io| resolver.resolve(io, secret))?)
     })?;
@@ -253,9 +253,7 @@ fn watch_collection(
     } = target;
     let addressbook = matches!(kind, DavKind::Addressbook);
     check(kind.home(), collection)?;
-    let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
     let collection = locate(&mut client, config.home, kind.home(), collection, shutdown)?;
     let interval = interval.unwrap_or(POLL_INTERVAL);
     let mut watched = Watched::open(&mut client, collection, kind, shutdown)?;
@@ -292,7 +290,7 @@ fn watch_collection(
         poll::retried(
             &mut client,
             shutdown,
-            || open(&view, config, &mut SecretResolver::new()),
+            || open(config, &mut SecretResolver::new(), shutdown),
             |client| watched.round(client, shutdown, &mut report),
         )?;
 
@@ -1331,8 +1329,7 @@ fn probe_collection(
     resolver: &mut SecretResolver,
 ) -> Result<()> {
     check(home, collection)?;
-    let view = view(config, resolver, shutdown)?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, resolver, shutdown)?;
     let collection = locate(&mut client, config.home, home, collection, shutdown)?;
 
     let result = match sync(&mut client, &collection, None, shutdown) {
@@ -2027,7 +2024,7 @@ mod tests {
         }
     }
 
-    fn client(addr: &str) -> DavClient<'static> {
+    fn client(addr: &str) -> DavClient {
         let server = format!("http://{addr}/");
         let tls = TlsConfig::default();
         let auth = DavAuthConfig::None;
@@ -2041,13 +2038,7 @@ mod tests {
         };
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let view = view(config, &mut SecretResolver::new(), &shutdown).unwrap();
-        open(
-            Box::leak(Box::new(view)),
-            config,
-            &mut SecretResolver::new(),
-        )
-        .unwrap()
+        open(config, &mut SecretResolver::new(), &shutdown).unwrap()
     }
 
     /// The id a listing of the account gives is what a configuration

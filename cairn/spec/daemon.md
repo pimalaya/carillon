@@ -120,7 +120,7 @@ The method SHALL be configured under its backend (`imap.watch`, `jmap.watch`, `m
 - **THEN** it is refused, naming the line and the methods that backend has, and no watch is started
 
 ### Requirement: The daemon owns the connection lifecycle
-The daemon SHALL own reconnection: a session that ends, for any reason other than a requested shutdown or a backend the build leaves out, SHALL be reopened after a capped exponential backoff, and a session that stayed up long enough to look healthy SHALL reset that backoff. Credentials SHALL be resolved per attempt rather than held, so a rotated secret is picked up by the next reconnect and residency stays minimal, a proxy password with its backend's TLS and proxy tables once per session and the account's credential for each connection: a connection opened inside a session (a round retried on a fresh connection, a JMAP event stream) SHALL present the credential resolved for it, never the one the session started with, but for a connection the HTTP layer opens again by itself after the server closed it idle, which carries the session's credential; a server refusing that one fails the round, which is retried on a fresh session with the credential resolved again. A session reopened after its connection was lost SHALL report what moved meanwhile where its backend can tell: IMAP SHALL resume from the UIDs and flags the lost watch knew, and Gmail from the history cursor the lost session had reached, both held in memory for as long as the account is watched. An IMAP session that ended on a refusal rather than a lost connection, a mailbox recreated under the same name among them, SHALL take a new baseline, as every session of the other backends does.
+The daemon SHALL own reconnection: a session that ends, for any reason other than a requested shutdown or a backend the build leaves out, SHALL be reopened after a capped exponential backoff, and a session that stayed up long enough to look healthy SHALL reset that backoff. Credentials, a proxy password included, SHALL be resolved per attempt rather than held, so a rotated secret is picked up by the next reconnect and residency stays minimal: a connection opened inside a session (a round retried on a fresh connection, a JMAP event stream) SHALL present the credential resolved for it, never the one the session started with, but for a connection the HTTP layer opens again by itself after the server closed it idle, which carries the session's credential; a server refusing that one fails the round, which is retried on a fresh session with the credential resolved again. A session reopened after its connection was lost SHALL report what moved meanwhile where its backend can tell: IMAP SHALL resume from the UIDs and flags the lost watch knew, and Gmail from the history cursor the lost session had reached, both held in memory for as long as the account is watched. An IMAP session that ended on a refusal rather than a lost connection, a mailbox recreated under the same name among them, SHALL take a new baseline, as every session of the other backends does.
 
 #### Scenario: The connection drops
 - **GIVEN** a running watch
@@ -131,6 +131,11 @@ The daemon SHALL own reconnection: a session that ends, for any reason other tha
 - **GIVEN** a JMAP watch whose server, once the session is open, refuses its token with 401 and takes the one the token command now prints
 - **WHEN** the next round is retried on a fresh connection, or the event stream is reopened
 - **THEN** it presents the new token, and the change that came meanwhile fires its hook rather than losing the session
+
+#### Scenario: A proxy password for each connection
+- **GIVEN** an IMAP backend whose `proxy.password` is a command
+- **WHEN** the envelope resolver opens a connection, then opens a fresh one after the first failed
+- **THEN** the command runs once for each connection
 
 #### Scenario: A message arrives during an outage
 - **GIVEN** an IMAP watch whose connection was lost
@@ -625,7 +630,7 @@ A CalDAV watch SHALL read member bodies only when its account configures `on-ala
 - **THEN** the alarm fires at 09:45 and not at 08:45, then not at all
 
 ### Requirement: An alarm hook templates against its firing
-`on-alarm-trigger` SHALL fill `$id`, `$collection` and `$calendar`, `$etag`, `$uid`, `$kind` (`event` or `task`), `$summary`, `$recurrenceId`, `$alarm` (the index of the `VALARM` among those of its component), `$alarmUid`, `$action` (`display` or `audio`), `$trigger` and `$at` (the start of the occurrence for an event, the due time for a task). Times SHALL be RFC 3339 with the system zone's offset, the `trigger` of the `alarm-fired` event aside (see the watch output). A variable the firing has no value for SHALL expand to nothing.
+`on-alarm-trigger` SHALL fill `$id`, `$collection` and `$calendar`, `$etag`, `$uid`, `$kind` (`event` or `task`), `$summary`, `$recurrenceId`, `$alarm` (the index of the `VALARM` among those of its component), `$alarmUid`, `$action` (`display` or `audio`), `$trigger` and `$at` (the start of the occurrence for an event, the due time for a task). Times SHALL be RFC 3339 with the system zone's offset, the `trigger` of the `alarm-fired` event aside (see the watch output). A variable the firing has no value for SHALL expand to nothing. The notification of an `AUDIO` alarm SHALL ask for the freedesktop sound `alarm-clock-elapsed`.
 
 #### Scenario: A command given the firing
 - **GIVEN** `caldav.hooks.on-alarm-trigger.command = 'echo "$uid $trigger" >> fired.log'`

@@ -36,7 +36,7 @@
 //! a session observed, then one result once a signal stopped it.
 //!
 //! app declares the catalogue every coroutine runs on (io-free's `app!`):
-//! each session builds an `App` from the view of its backend, its net
+//! each connection builds an `App` from a view of its backend, its net
 //! module reading in slices that see a shutdown, and the configuration
 //! loader, the secret commands and the notifications run on one of their
 //! own. http pairs an app with the session state an HTTP library lends

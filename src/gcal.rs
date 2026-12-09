@@ -50,9 +50,9 @@ const EVENT_PAGE: u32 = 2500;
 const PRIMARY: &str = "primary";
 
 /// Carillon's HTTP host serving the Calendar API.
-pub type GcalHost<'a> = HttpHost<'a, GcalSession>;
+pub type GcalHost = HttpHost<GcalSession>;
 
-/// The view a Calendar API session opens its connections with, its proxy
+/// The view a Calendar API session opens a connection with, its proxy
 /// password resolved through `resolver`, its reads looking at `shutdown`
 /// and waiting [`SILENCE`] at most.
 fn view(
@@ -64,14 +64,15 @@ fn view(
     AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
 }
 
-/// Opens a host for the Calendar API on an app built from `view`,
-/// resolving the token through `resolver`. Nothing is sent yet.
-pub fn open<'a>(
-    view: &'a AppView,
+/// Opens a host for the Calendar API on an app of its own, resolving its
+/// proxy password, then its token, through `resolver`, its reads looking
+/// at `shutdown`. Nothing is sent yet.
+pub fn open(
     config: &GcalConfig,
     resolver: &mut SecretResolver,
-) -> Result<GcalHost<'a>> {
-    let mut app = App::from_view(view);
+    shutdown: &Arc<AtomicBool>,
+) -> Result<GcalHost> {
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
     let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
     let mut session = GcalSession::new(format!("Bearer {}", token.expose_secret()).into());
 
@@ -89,8 +90,7 @@ pub fn open<'a>(
 ///
 /// The read is what proves the token: `primary` resolves with no request.
 pub fn probe(config: &GcalConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let view = view(config, resolver, &Arc::default())?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, resolver, &Arc::default())?;
     let read = read_one(&mut client, &config.calendar);
     read.map_err(|err| client.silenced(err))
 }
@@ -124,9 +124,7 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
     let armed = Watched::arm(&mut client, &config.calendar);
     let mut watched = armed.map_err(|err| client.silenced(err))?;
     on_open();
@@ -139,7 +137,7 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(&view, config, &mut SecretResolver::new()),
+            || open(config, &mut SecretResolver::new(), shutdown),
             |client| {
                 client.forget_silence();
                 let round = watched.round(client, &mut on_event);
@@ -367,7 +365,7 @@ mod tests {
     use crate::{gcal::*, http_script};
 
     /// A Calendar host on a network answering `answers`.
-    fn scripted(answers: &[(&str, &str)]) -> GcalHost<'static> {
+    fn scripted(answers: &[(&str, &str)]) -> GcalHost {
         let (app, _) = http_script::app(answers);
         let mut session = GcalSession::new(SecretString::from("Bearer token"));
         session.layer.probe = false;

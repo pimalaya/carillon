@@ -56,7 +56,8 @@ use std::{
 #[cfg(any(dav, feature = "jmap"))]
 use anyhow::bail;
 use anyhow::{Context, Result};
-use io_free::run::Run;
+use io_free::{fs::path::FsPath, run::Run};
+use io_free_hosts::fs::std::fs_path_from_std;
 #[cfg(birthday)]
 use jiff::civil::Time;
 #[cfg(network)]
@@ -122,16 +123,17 @@ impl TomlConfig for Config {
 
 impl Config {
     /// Loads the config from `config_paths`, every default location that
-    /// exists when none is given, on an app of its own.
+    /// exists when none is given, on an app of its own. A path is read as
+    /// the platform spells it, one that is not UTF-8 included.
     ///
     /// No configuration fails with pimalaya-config's `ConfigMissingError`
     /// alone, naming the path looked at, the first `-c` path or else the
     /// default one, and the documented sample: carillon writes none, an
     /// account being written by hand.
     pub fn load(config_paths: &[PathBuf]) -> Result<Config> {
-        let paths: Vec<String> = config_paths
+        let paths: Vec<FsPath> = config_paths
             .iter()
-            .map(|path| path.to_string_lossy().into_owned())
+            .map(|path| fs_path_from_std(path))
             .collect();
 
         let config: Config = match app::boot().run(|io| load(io, &paths)) {
@@ -690,6 +692,21 @@ mod tests {
         assert!(cert.ends_with("certs/example.pem"));
     }
 
+    /// A `-c` path that is not UTF-8 is read as it is spelled, never with
+    /// its invalid bytes replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_read_exactly() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"carillon-\xff.toml"));
+        std::fs::write(&path, document("")).unwrap();
+
+        let config = Config::load(&[path]).expect("load the config");
+        assert!(config.accounts.contains_key("perso"));
+    }
+
     #[test]
     fn an_unset_alpn_is_told_apart_from_an_empty_one() {
         let unset: Config = toml::from_str(&document("")).expect("parse the config");
@@ -771,6 +788,42 @@ mod tests {
         };
 
         assert!(config.to_net_proxy(&SecretResolver::new()).is_err());
+    }
+
+    /// A proxy table refused for its URL or its missing username runs no
+    /// password command: the refusal comes first.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_proxy_runs_no_password_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let line = format!("echo run >> '{}'; echo p", runs.display());
+        let password = Secret::Command(CommandConfig::Shell(line));
+        let shutdown = Default::default();
+
+        let tables = [
+            ("https://127.0.0.1:3128", Some("u")),
+            ("socks5://127.0.0.1:1080", None),
+        ];
+
+        for (url, username) in tables {
+            let proxy = ProxyConfig {
+                url: String::from(url),
+                username: username.map(String::from),
+                password: Some(password.clone()),
+            };
+            let resolver = &mut SecretResolver::new();
+            let view = app::AppView::new(
+                &TlsConfig::default(),
+                Some(&proxy),
+                resolver,
+                &shutdown,
+                None,
+            );
+            assert!(view.is_err(), "{url}");
+        }
+
+        assert!(!runs.exists());
     }
 
     /// A JMAP account in the shape the tests below vary.

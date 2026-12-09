@@ -24,7 +24,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     path::PathBuf,
     process::{Child, Command, Stdio},
-    sync::LazyLock,
+    sync::{Arc, LazyLock},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -67,7 +67,16 @@ const SETTLE: Duration = Duration::from_secs(120);
 
 /// The network settings the suites make their changes with: the default
 /// TLS and the system's proxy.
-static NET: LazyLock<NetView> = LazyLock::new(NetView::default);
+static NET: LazyLock<Net> = LazyLock::new(|| Net(Arc::default()));
+
+/// What [`App::new`] takes: the shared network settings.
+struct Net(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Net {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
 
 io_free::app! {
     net: io_free_hosts::net::std;

@@ -50,7 +50,7 @@ use pimalaya_config::secret::SecretResolver;
 use url::Url;
 
 use crate::{
-    app::{App, AppView, net::SILENCE},
+    app::{self, App, AppView, net::SILENCE},
     config::imap::{ImapConfig, resolve_auto_id_params},
     error::ErrorCode,
     event::{ItemSummary, WatchDomain, WatchEvent},
@@ -67,10 +67,10 @@ pub struct ImapHost<'a> {
     session: ImapSession,
 }
 
-/// The view an IMAP session opens its connections with: the backend's
-/// TLS and proxy, the proxy password resolved through `resolver`, each
+/// The view an IMAP session opens a connection with: the backend's TLS
+/// and proxy, the proxy password resolved through `resolver`, each
 /// read looking at `shutdown` and waiting [`SILENCE`] at most.
-pub fn view(
+fn view(
     config: &ImapConfig,
     resolver: &mut SecretResolver,
     shutdown: &Arc<AtomicBool>,
@@ -85,24 +85,22 @@ pub fn view(
 /// several backends of one account spawns each distinct credential
 /// command once.
 pub fn probe(config: &ImapConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let view = view(config, resolver, &Arc::default())?;
-    connect(&view, config, resolver)?;
+    connect(config, resolver, &Arc::default())?;
     Ok(())
 }
 
-/// Opens an authenticated session on an app built from `view`, with the
-/// capabilities the handshake reported.
+/// Opens an authenticated session on an app of its own, its reads looking
+/// at `shutdown`, with the capabilities the handshake reported.
 ///
 /// Every protocol decision (transport from the scheme, STARTTLS ordering,
 /// the `ID` quirk, the SASL-IR policy) belongs to io-imap's session
 /// coroutine; this only resolves the config into its inputs, the
-/// credential through `resolver`.
+/// credential, then the proxy password, through `resolver`.
 fn connect<'a>(
-    view: &'a AppView,
     config: &ImapConfig,
     resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
 ) -> Result<(ImapHost<'a>, Vec<Capability<'static>>)> {
-    let mut app = App::from_view(view);
     let alpn = config.alpn.clone().unwrap_or_else(default_alpn);
 
     let server = parse_server(&config.server)?;
@@ -115,10 +113,11 @@ fn connect<'a>(
                 .ok_or_else(|| anyhow!("Cannot derive host from IMAP server `{server}`"))?;
             let port = server.port().unwrap_or(default_port(server.scheme()));
             sasl.try_into_sasl(host, port, |secret| {
-                Ok(app.run(|io| resolver.resolve(io, secret))?)
+                Ok(app::boot().run(|io| resolver.resolve(io, secret))?)
             })
         })
         .transpose()?;
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
 
     let opts = ImapSessionOpenOptions {
         starttls: config.starttls,
@@ -158,7 +157,7 @@ fn command<'a, T>(
 }
 
 /// Watches `collection` over a held IDLE, until the connection ends or
-/// the view's shutdown is set.
+/// `shutdown` is set.
 ///
 /// The watch runs on this thread, its reads waking each second to look
 /// at the shutdown, and each event it hands over is passed to `on_event`
@@ -171,11 +170,11 @@ fn command<'a, T>(
 /// `on_open` is called once the session is authenticated and its mailbox
 /// examined, right before the first wait.
 pub fn watch_idle(
-    view: &AppView,
     config: &ImapConfig,
     collection: &str,
     timeout: Option<Duration>,
     resume: &mut Option<ImapMailboxWatchState>,
+    shutdown: &Arc<AtomicBool>,
     on_open: impl FnOnce(),
     on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
@@ -184,7 +183,9 @@ pub fn watch_idle(
         poll: None,
     };
 
-    watch(view, config, collection, opts, resume, on_open, on_event)
+    watch(
+        config, collection, opts, resume, shutdown, on_open, on_event,
+    )
 }
 
 /// Watches `collection` the same way, re-reading on an interval instead
@@ -197,11 +198,11 @@ pub fn watch_idle(
 /// `on_open` is called once the session is authenticated and its mailbox
 /// examined, right before the first wait.
 pub fn watch_poll(
-    view: &AppView,
     config: &ImapConfig,
     collection: &str,
     interval: Option<Duration>,
     resume: &mut Option<ImapMailboxWatchState>,
+    shutdown: &Arc<AtomicBool>,
     on_open: impl FnOnce(),
     on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
@@ -210,7 +211,9 @@ pub fn watch_poll(
         poll: Some(interval.unwrap_or(POLL_INTERVAL)),
     };
 
-    watch(view, config, collection, opts, resume, on_open, on_event)
+    watch(
+        config, collection, opts, resume, shutdown, on_open, on_event,
+    )
 }
 
 /// Opens the session and runs the watch on it until it ends.
@@ -227,15 +230,15 @@ pub fn watch_poll(
 /// a new baseline, a mailbox recreated meanwhile refusing the state of
 /// the old one forever.
 fn watch(
-    view: &AppView,
     config: &ImapConfig,
     collection: &str,
     opts: ImapMailboxWatchOptions,
     resume: &mut Option<ImapMailboxWatchState>,
+    shutdown: &Arc<AtomicBool>,
     on_open: impl FnOnce(),
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
-    let (mut host, capability) = connect(view, config, &mut SecretResolver::new())?;
+    let (mut host, capability) = connect(config, &mut SecretResolver::new(), shutdown)?;
     let watched = Mailbox::try_from(collection.to_string())
         .map_err(|err| anyhow!("Invalid mailbox name `{collection}`: {err}"))?;
 
@@ -264,7 +267,7 @@ fn watch(
 
     match watched {
         Ok(_) => Ok(()),
-        Err(_) if view.shutdown.load(Ordering::SeqCst) => Ok(()),
+        Err(_) if shutdown.load(Ordering::SeqCst) => Ok(()),
         Err(err) => {
             let lost = err.downcast_ref::<ImapClientError>();
 
@@ -333,24 +336,24 @@ fn render_flags(flags: &[Flag<'static>]) -> BTreeSet<String> {
 /// notification wants.
 ///
 /// The watch connection is busy holding IDLE, so resolving rides its own,
-/// an app of its own built from the session's view, opened on the first
-/// arrival a hook asks about, its reads looking at the shutdown flag and
-/// failing after [`SILENCE`] of silence, so a silent server holds neither
-/// a Ctrl+C nor the watch for long.
+/// an app of its own, its credential and proxy password resolved for it,
+/// opened on the first arrival a hook asks about, its reads looking at
+/// the shutdown flag and failing after [`SILENCE`] of silence, so a
+/// silent server holds neither a Ctrl+C nor the watch for long.
 pub struct Resolver<'a> {
-    view: &'a AppView,
     config: &'a ImapConfig,
     mailbox: &'a str,
+    shutdown: &'a Arc<AtomicBool>,
     host: Option<ImapHost<'a>>,
 }
 
 impl<'a> Resolver<'a> {
     /// Prepares a resolver, opening nothing until something is resolved.
-    pub fn new(view: &'a AppView, config: &'a ImapConfig, mailbox: &'a str) -> Self {
+    pub fn new(config: &'a ImapConfig, mailbox: &'a str, shutdown: &'a Arc<AtomicBool>) -> Self {
         Self {
-            view,
             config,
             mailbox,
+            shutdown,
             host: None,
         }
     }
@@ -360,7 +363,7 @@ impl<'a> Resolver<'a> {
     pub fn summary(&mut self, uid: &str) -> Result<ItemSummary> {
         let fetched = match self.fetch(uid) {
             Ok(summary) => return Ok(summary),
-            Err(err) if self.view.shutdown.load(Ordering::SeqCst) => Err(err),
+            Err(err) if self.shutdown.load(Ordering::SeqCst) => Err(err),
             Err(err) => {
                 debug!("resolver session lost, reconnecting: {err:#}");
                 self.host = None;
@@ -391,7 +394,7 @@ impl<'a> Resolver<'a> {
             Some(host) => host,
             None => {
                 let resolver = &mut SecretResolver::new();
-                let (host, _capability) = connect(self.view, self.config, resolver)?;
+                let (host, _capability) = connect(self.config, resolver, self.shutdown)?;
                 self.host.insert(host)
             }
         };
@@ -576,11 +579,6 @@ mod tests {
         }
     }
 
-    /// The view of a session of `config`, its reads looking at `shutdown`.
-    fn session_view(config: &ImapConfig, shutdown: &Arc<AtomicBool>) -> AppView {
-        view(config, &mut SecretResolver::new(), shutdown).unwrap()
-    }
-
     /// Runs one polling watch until its first event, answering what it
     /// ended on, the events it reported, and how many of them came before
     /// the session was reported open, `None` when it never was.
@@ -598,8 +596,9 @@ mod tests {
             events.borrow_mut().push(event);
             shutdown.store(true, Ordering::SeqCst);
         };
-        let view = session_view(config, &shutdown);
-        let result = watch_poll(&view, config, "INBOX", interval, resume, on_open, on_event);
+        let result = watch_poll(
+            config, "INBOX", interval, resume, &shutdown, on_open, on_event,
+        );
 
         (result, events.into_inner(), opened.get())
     }
@@ -780,8 +779,7 @@ mod tests {
     fn a_resolve_refused_with_overquota_is_quota_exceeded() {
         let config = refuse(Some("OVERQUOTA"));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let view = session_view(&config, &shutdown);
-        let mut resolver = Resolver::new(&view, &config, "INBOX");
+        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
 
         let err = resolver.summary("1").unwrap_err();
         assert_eq!(
@@ -798,8 +796,7 @@ mod tests {
 
         thread::spawn(move || {
             let shutdown = Arc::new(AtomicBool::new(false));
-            let view = session_view(&config, &shutdown);
-            let mut resolver = Resolver::new(&view, &config, "INBOX");
+            let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
             let summary = resolver.summary("1").map(|_| ());
             sent.send(summary).unwrap();
         });
@@ -895,8 +892,7 @@ mod tests {
     fn a_failed_resolve_drops_its_session() {
         let config = refuse(Some("OVERQUOTA"));
         let shutdown = Arc::new(AtomicBool::new(false));
-        let view = session_view(&config, &shutdown);
-        let mut resolver = Resolver::new(&view, &config, "INBOX");
+        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
 
         assert!(resolver.summary("1").is_err());
         assert!(resolver.host.is_none());
@@ -933,13 +929,12 @@ mod tests {
             };
 
             let started = std::time::Instant::now();
-            let view = session_view(&config, &shutdown);
             let result = watch_idle(
-                &view,
                 &config,
                 "INBOX",
                 None,
                 &mut resume,
+                &shutdown,
                 on_open,
                 |_, _| (),
             );
@@ -974,13 +969,12 @@ mod tests {
                 });
             };
 
-            let view = session_view(&config, &shutdown);
             let watched = watch_poll(
-                &view,
                 &config,
                 "INBOX",
                 interval,
                 &mut None,
+                &shutdown,
                 on_open,
                 |_, _| (),
             );
@@ -1004,8 +998,15 @@ mod tests {
                 events.push(event);
                 crate::poll::stop(&shutdown);
             };
-            let view = session_view(&config, &shutdown);
-            let result = watch_idle(&view, &config, "INBOX", None, &mut None, || (), on_event);
+            let result = watch_idle(
+                &config,
+                "INBOX",
+                None,
+                &mut None,
+                &shutdown,
+                || (),
+                on_event,
+            );
 
             (result.map_err(|err| format!("{err:#}")), events)
         });
@@ -1069,8 +1070,15 @@ mod tests {
         let (result, resume) = within(SILENCE * 5, move || {
             let shutdown = Arc::new(AtomicBool::new(false));
             let mut resume = None;
-            let view = session_view(&config, &shutdown);
-            let result = watch_idle(&view, &config, "INBOX", None, &mut resume, || (), |_, _| ());
+            let result = watch_idle(
+                &config,
+                "INBOX",
+                None,
+                &mut resume,
+                &shutdown,
+                || (),
+                |_, _| (),
+            );
 
             (result.map_err(|err| format!("{err:#}")), resume)
         });
@@ -1103,8 +1111,7 @@ mod tests {
         ))
         .unwrap();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let view = session_view(&config, &shutdown);
-        let (mut host, _) = connect(&view, &config, &mut SecretResolver::new()).unwrap();
+        let (mut host, _) = connect(&config, &mut SecretResolver::new(), &shutdown).unwrap();
         let ImapHost { app, session } = &mut host;
         let inbox = || Mailbox::try_from(String::from("INBOX")).unwrap();
 
@@ -1130,8 +1137,7 @@ mod tests {
         let (result, events, resolved) = within(SILENCE * 6, move || {
             let shutdown = Arc::new(AtomicBool::new(false));
             let stopper = shutdown.clone();
-            let silent_view = session_view(&silent, &shutdown);
-            let mut resolver = Resolver::new(&silent_view, &silent, "INBOX");
+            let mut resolver = Resolver::new(&silent, "INBOX", &shutdown);
             let mut events = Vec::new();
             let mut resolved = Vec::new();
 
@@ -1147,8 +1153,15 @@ mod tests {
                 }
             };
 
-            let view = session_view(&config, &shutdown);
-            let result = watch_idle(&view, &config, "INBOX", None, &mut None, || (), on_event);
+            let result = watch_idle(
+                &config,
+                "INBOX",
+                None,
+                &mut None,
+                &shutdown,
+                || (),
+                on_event,
+            );
 
             (result.map_err(|err| format!("{err:#}")), events, resolved)
         });
@@ -1203,9 +1216,33 @@ mod tests {
         (config, got)
     }
 
-    /// Each SCRAM session sends a client nonce drawn for it, never an
-    /// empty one, which io-imap refuses before writing, nor the nonce of
-    /// another session.
+    /// Each connection of a session runs the proxy password command again,
+    /// as it resolves the credential again: the resolver's first fetch and
+    /// its retry on a fresh connection run it twice.
+    #[cfg(unix)]
+    #[test]
+    fn each_connection_resolves_the_proxy_password_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let config: ImapConfig = from_str(&format!(
+            "mailbox = \"INBOX\"\nserver = \"imap://127.0.0.1:1\"\n\
+             proxy.url = \"http://127.0.0.1:1\"\nproxy.username = \"u\"\n\
+             proxy.password.command = \"echo run >> '{}'; echo p\"\n",
+            runs.display()
+        ))
+        .unwrap();
+        let shutdown = Arc::new(AtomicBool::new(false));
+
+        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
+        assert!(resolver.summary("1").is_err());
+
+        let runs = std::fs::read_to_string(&runs).unwrap();
+        assert_eq!(2, runs.lines().count(), "{runs}");
+    }
+
+    /// Each SCRAM session sends a client nonce drawn for it from the
+    /// random module, never an empty one, nor the nonce of another
+    /// session.
     #[test]
     fn a_scram_session_sends_a_drawn_nonce() {
         use mime::codec::base64;

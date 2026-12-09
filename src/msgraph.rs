@@ -77,9 +77,9 @@ const EVENT_PAGE: u32 = 250;
 const DELTA_PAGE: u32 = 1000;
 
 /// Carillon's HTTP host serving Microsoft Graph.
-pub type MsgraphHost<'a> = HttpHost<'a, MsgraphSession>;
+pub type MsgraphHost = HttpHost<MsgraphSession>;
 
-/// The view a Graph session opens its connections with, its proxy
+/// The view a Graph session opens a connection with, its proxy
 /// password resolved through `resolver`, its reads looking at `shutdown`
 /// and waiting [`SILENCE`] at most.
 fn view(
@@ -91,14 +91,15 @@ fn view(
     AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
 }
 
-/// Opens a host for the Graph API on an app built from `view`, resolving
-/// the token through `resolver`. Nothing is sent yet.
-pub fn open<'a>(
-    view: &'a AppView,
+/// Opens a host for the Graph API on an app of its own, resolving its
+/// proxy password, then its token, through `resolver`, its reads looking
+/// at `shutdown`. Nothing is sent yet.
+pub fn open(
     config: &MsgraphConfig,
     resolver: &mut SecretResolver,
-) -> Result<MsgraphHost<'a>> {
-    let mut app = App::from_view(view);
+    shutdown: &Arc<AtomicBool>,
+) -> Result<MsgraphHost> {
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
     let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
     let mut session = MsgraphSession::new(format!("Bearer {}", token.expose_secret()).into());
 
@@ -119,8 +120,7 @@ pub fn open<'a>(
 /// proves the transport, the token, its scopes and that each collection
 /// exists.
 pub fn probe(config: &MsgraphConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let view = view(config, resolver, &Arc::default())?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, resolver, &Arc::default())?;
 
     for (domain, collection) in config.collections() {
         let resolved = match domain {
@@ -150,9 +150,7 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
     let mut watched = Vec::new();
 
     for (domain, collection) in config.collections() {
@@ -171,7 +169,7 @@ pub fn watch(
             poll::retried(
                 &mut client,
                 shutdown,
-                || open(&view, config, &mut SecretResolver::new()),
+                || open(config, &mut SecretResolver::new(), shutdown),
                 |client| {
                     client.forget_silence();
                     let round = watched.round(client, resolve, &mut on_event);
@@ -696,7 +694,7 @@ mod tests {
 
     /// A Graph host on a network answering `answers`, beside the requests
     /// it is written.
-    fn scripted(answers: &[(&str, &str)]) -> (MsgraphHost<'static>, Arc<Mutex<Vec<String>>>) {
+    fn scripted(answers: &[(&str, &str)]) -> (MsgraphHost, Arc<Mutex<Vec<String>>>) {
         let (app, requests) = http_script::app(answers);
         let mut session = MsgraphSession::new(SecretString::from("Bearer token"));
         session.layer.probe = false;

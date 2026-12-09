@@ -20,7 +20,6 @@ use pimalaya_config::{
     net::{ProxyConfig, TlsConfig},
     secret::Secret,
 };
-use rand::{RngExt, distr::Alphanumeric, rng};
 use secrecy::SecretString;
 use serde::Deserialize;
 
@@ -212,7 +211,9 @@ impl SaslConfig {
     ///
     /// `host` and `port` come from the live server URL, and only
     /// OAUTHBEARER uses them, echoed in its GS2 header. `resolve` answers
-    /// the value of each credential.
+    /// the value of each credential. A SCRAM client nonce is left empty, so
+    /// io-imap draws one for each session from the catalogue's random
+    /// module.
     pub fn try_into_sasl(
         self,
         host: impl ToString,
@@ -243,20 +244,11 @@ impl SaslConfig {
             SaslConfig::ScramSha256(c) => Sasl::ScramSha256(SaslScramCreds {
                 username: c.username,
                 password: resolve(&c.password)?,
-                nonce: client_nonce(),
+                nonce: Vec::new(),
                 channel_binding: SaslGs2ChannelBinding::Unsupported,
             }),
         })
     }
-}
-
-/// A SCRAM-SHA-256 client nonce: 24 alphanumeric octets, printable ASCII
-/// without a comma as RFC 5802 asks, drawn again at each session.
-///
-/// The coroutines take the nonce as an input and draw none, so carillon
-/// does.
-fn client_nonce() -> Vec<u8> {
-    rng().sample_iter(Alphanumeric).take(24).collect()
 }
 
 impl ImapConfig {

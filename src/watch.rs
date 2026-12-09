@@ -47,8 +47,6 @@ use jiff::{Timestamp, tz::TimeZone};
 use log::warn;
 use log::{debug, error, info};
 use pimalaya_cli::{printer::Printer, signal::Shutdown};
-#[cfg(feature = "imap")]
-use pimalaya_config::secret::SecretResolver;
 use pimalaya_config::toml::TomlConfig;
 
 #[cfg(birthday)]
@@ -340,8 +338,7 @@ fn watch_session(
     if backend.allows_imap() {
         if let Some(imap_config) = &config.imap {
             let collection = imap_config.collection();
-            let view = imap::view(imap_config, &mut SecretResolver::new(), shutdown)?;
-            let mut resolver = Resolver::new(&view, imap_config, collection.value);
+            let mut resolver = Resolver::new(imap_config, collection.value, shutdown);
             let mut on_event = |event: WatchEvent, summary: Option<ItemSummary>| {
                 let hook = imap_config.hooks.get(&event);
 
@@ -356,11 +353,11 @@ fn watch_session(
 
             return match &imap_config.watch {
                 Some(ImapWatchConfig::Poll(poll)) => imap::watch_poll(
-                    &view,
                     imap_config,
                     collection.value,
                     poll.interval(),
                     &mut resume.imap,
+                    shutdown,
                     || events.opened("imap", WatchMethod::Poll, vec![collection]),
                     &mut on_event,
                 ),
@@ -371,11 +368,11 @@ fn watch_session(
                     };
 
                     imap::watch_idle(
-                        &view,
                         imap_config,
                         collection.value,
                         idle.timeout(),
                         &mut resume.imap,
+                        shutdown,
                         || events.opened("imap", WatchMethod::Idle, vec![collection]),
                         &mut on_event,
                     )

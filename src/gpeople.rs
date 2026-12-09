@@ -61,9 +61,9 @@ const GROUP_PREFIX: &str = "contactGroups/";
 const EVERY_CONTACT: &str = "contacts";
 
 /// Carillon's HTTP host serving the People API.
-pub type GpeopleHost<'a> = HttpHost<'a, GpeopleSession>;
+pub type GpeopleHost = HttpHost<GpeopleSession>;
 
-/// The view a People API session opens its connections with, its proxy
+/// The view a People API session opens a connection with, its proxy
 /// password resolved through `resolver`, its reads looking at `shutdown`
 /// and waiting [`SILENCE`] at most.
 fn view(
@@ -75,14 +75,15 @@ fn view(
     AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
 }
 
-/// Opens a host for the People API on an app built from `view`, resolving
-/// the token through `resolver`. Nothing is sent yet.
-pub fn open<'a>(
-    view: &'a AppView,
+/// Opens a host for the People API on an app of its own, resolving its
+/// proxy password, then its token, through `resolver`, its reads looking
+/// at `shutdown`. Nothing is sent yet.
+pub fn open(
     config: &GpeopleConfig,
     resolver: &mut SecretResolver,
-) -> Result<GpeopleHost<'a>> {
-    let mut app = App::from_view(view);
+    shutdown: &Arc<AtomicBool>,
+) -> Result<GpeopleHost> {
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
     let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
     let mut session = GpeopleSession::new(format!("Bearer {}", token.expose_secret()).into());
 
@@ -98,8 +99,7 @@ pub fn open<'a>(
 /// Opens the connection and resolves the group, which proves the
 /// transport, the token and that the group exists.
 pub fn probe(config: &GpeopleConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let view = view(config, resolver, &Arc::default())?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, resolver, &Arc::default())?;
     let read = read_one(&mut client, &config.addressbook);
     read.map_err(|err| client.silenced(err))
 }
@@ -135,9 +135,7 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
     let armed = Watched::arm(&mut client, &config.addressbook);
     let mut watched = armed.map_err(|err| client.silenced(err))?;
     on_open();
@@ -150,7 +148,7 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(&view, config, &mut SecretResolver::new()),
+            || open(config, &mut SecretResolver::new(), shutdown),
             |client| {
                 client.forget_silence();
                 let round = watched.round(client, &mut on_event);
@@ -415,7 +413,7 @@ mod tests {
     use crate::{gpeople::*, http_script};
 
     /// A People host on a network answering `answers`.
-    fn scripted(answers: &[(&str, &str)]) -> GpeopleHost<'static> {
+    fn scripted(answers: &[(&str, &str)]) -> GpeopleHost {
         let (app, _) = http_script::app(answers);
         let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
         session.layer.probe = false;

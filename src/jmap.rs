@@ -61,7 +61,7 @@ use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
 use crate::{
-    app::{App, AppView},
+    app::{self, App, AppView},
     config::{
         jmap::{JmapAuthConfig, JmapConfig},
         parse_url,
@@ -86,9 +86,9 @@ const LISTINGS: usize = 3;
 const PINGS_MISSED: u64 = 3;
 
 /// Carillon's HTTP host serving JMAP.
-pub type JmapHost<'a> = HttpHost<'a, JmapClientState>;
+pub type JmapHost = HttpHost<JmapClientState>;
 
-/// The view a JMAP session opens its connections with: the backend's TLS
+/// The view a JMAP session opens a connection with: the backend's TLS
 /// and proxy, the proxy password resolved through `resolver`, each read
 /// looking at `shutdown` and waiting [`REQUEST_SILENCE`] at most, which
 /// bounds a poll against a server that stopped answering, and so how long
@@ -113,23 +113,23 @@ fn view(
 /// several backends of one account spawns each distinct credential
 /// command once.
 pub fn probe(config: &JmapConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let view = view(config, resolver, &Arc::default())?;
-    connect(&view, config, resolver)?;
+    connect(config, resolver, &Arc::default())?;
     Ok(())
 }
 
-/// Opens a session against the configured server on an app built from
-/// `view`, its credential resolved through `resolver`.
-fn connect<'a>(
-    view: &'a AppView,
+/// Opens a session against the configured server on an app of its own,
+/// its reads looking at `shutdown`, its credential, then its proxy
+/// password, resolved through `resolver`.
+fn connect(
     config: &JmapConfig,
     resolver: &mut SecretResolver,
-) -> Result<JmapHost<'a>> {
+    shutdown: &Arc<AtomicBool>,
+) -> Result<JmapHost> {
     let url = parse_server(&config.server)?;
-    let mut app = App::from_view(view);
     let http_auth = http_auth(&config.auth, |secret| {
-        Ok(app.run(|io| resolver.resolve(io, secret))?)
+        Ok(app::boot().run(|io| resolver.resolve(io, secret))?)
     })?;
+    let app = App::from_view(view(config, resolver, shutdown)?);
 
     let mut session = JmapClientState::new(http_auth);
 
@@ -198,8 +198,7 @@ pub fn watch_poll(
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
     let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let (mut client, mut watched) = arm(&view, config, resolver)?;
+    let (mut client, mut watched) = arm(config, resolver, shutdown)?;
     on_open();
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -209,7 +208,7 @@ pub fn watch_poll(
 
         rounds(
             &mut client,
-            &view,
+            shutdown,
             config,
             &mut watched,
             resolve,
@@ -239,13 +238,12 @@ pub fn watch_push(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let (mut client, mut watched) = arm(&view, config, resolver)?;
+    let (mut client, mut watched) = arm(config, resolver, shutdown)?;
     on_open();
     let mut last_event_id = None;
 
     while !shutdown.load(Ordering::SeqCst) {
-        let news = subscribe(&view, config, &watched, ping, &mut last_event_id)?;
+        let news = subscribe(shutdown, config, &watched, ping, &mut last_event_id)?;
 
         if !news {
             continue;
@@ -253,7 +251,7 @@ pub fn watch_push(
 
         rounds(
             &mut client,
-            &view,
+            shutdown,
             config,
             &mut watched,
             resolve,
@@ -264,15 +262,15 @@ pub fn watch_push(
     Ok(())
 }
 
-/// Opens the session on an app built from `view`, its credential
+/// Opens the session ([`connect`]), its credential and proxy password
 /// resolved through `resolver`, and reads every configured collection as
 /// it stands.
-fn arm<'a>(
-    view: &'a AppView,
+fn arm(
     config: &JmapConfig,
     resolver: &mut SecretResolver,
-) -> Result<(JmapHost<'a>, Vec<Watched>)> {
-    let mut client = connect(view, config, resolver)?;
+    shutdown: &Arc<AtomicBool>,
+) -> Result<(JmapHost, Vec<Watched>)> {
+    let mut client = connect(config, resolver, shutdown)?;
     let mut watched = Vec::new();
 
     for (domain, collection) in config.collections() {
@@ -285,10 +283,11 @@ fn arm<'a>(
 }
 
 /// Runs one round per watched collection, each retried once on a fresh
-/// session ([`poll::retried`]) of `view`, its credential resolved again.
-fn rounds<'a>(
-    client: &mut JmapHost<'a>,
-    view: &'a AppView,
+/// session ([`poll::retried`]), its credential and proxy password resolved
+/// again.
+fn rounds(
+    client: &mut JmapHost,
+    shutdown: &Arc<AtomicBool>,
     config: &JmapConfig,
     watched: &mut [Watched],
     resolve: bool,
@@ -297,8 +296,8 @@ fn rounds<'a>(
     for watched in watched {
         poll::retried(
             client,
-            &view.shutdown,
-            || connect(view, config, &mut SecretResolver::new()),
+            shutdown,
+            || connect(config, &mut SecretResolver::new(), shutdown),
             |client| {
                 client.forget_silence();
                 let round = watched.round(client, resolve, on_event);
@@ -809,14 +808,13 @@ fn summarize(email: &JmapEmail) -> ItemSummary {
 /// The subscription opens a session of its own, its credential resolved
 /// again, and leaves the client's connection to the next round.
 fn subscribe(
-    view: &AppView,
+    shutdown: &Arc<AtomicBool>,
     config: &JmapConfig,
     watched: &[Watched],
     ping: u64,
     last_event_id: &mut Option<String>,
 ) -> Result<bool> {
-    let resolver = &mut SecretResolver::new();
-    let mut source = connect(view, config, resolver)?;
+    let mut source = connect(config, &mut SecretResolver::new(), shutdown)?;
     let types: Vec<&str> = watched.iter().map(Watched::type_name).collect();
     let opts = JmapEventSourceOptions {
         last_event_id: last_event_id.clone(),
@@ -866,7 +864,7 @@ fn subscribe(
             }
             Ok(Some(JmapEventSourceEvent::Ping)) => continue,
             Ok(None) => return Ok(false),
-            Err(_) if view.shutdown.load(Ordering::SeqCst) => return Ok(false),
+            Err(_) if shutdown.load(Ordering::SeqCst) => return Ok(false),
             Err(_) if source.app.modules.net.silent().is_some() => {
                 debug!("jmap event stream missed {PINGS_MISSED} pings, reopening it");
                 return Ok(false);
@@ -1729,13 +1727,6 @@ mod tests {
         })
     }
 
-    /// The view of a session of `config`, its reads looking at `shutdown`,
-    /// leaked so that a host built from it outlives the helper building it.
-    fn leaked(config: &JmapConfig, shutdown: &Arc<AtomicBool>) -> &'static AppView {
-        let view = view(config, &mut SecretResolver::new(), shutdown).unwrap();
-        Box::leak(Box::new(view))
-    }
-
     /// An account on [`serve`] whose token command reads `token`.
     fn on_mock(addr: SocketAddr, token: &Path) -> JmapConfig {
         toml::from_str(&format!(
@@ -1747,7 +1738,7 @@ mod tests {
     }
 
     /// A session opened on [`serve`] answering from `mock`, its token `T1`.
-    fn opened(mock: Mock) -> (JmapHost<'static>, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
+    fn opened(mock: Mock) -> (JmapHost, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         fs::write(&token, "T1").unwrap();
@@ -1757,15 +1748,14 @@ mod tests {
         }));
 
         let config = on_mock(serve(mock.clone()), &token);
-        let view = leaked(&config, &Arc::default());
-        let client = connect(view, &config, &mut SecretResolver::new()).unwrap();
+        let client = connect(&config, &mut SecretResolver::new(), &Arc::default()).unwrap();
 
         (client, config, mock, dir)
     }
 
     /// A session opened on `T1`, the server then taking `T2` alone, as a
     /// token rotating while the watch holds it.
-    fn expired() -> (JmapHost<'static>, JmapConfig, TempDir) {
+    fn expired() -> (JmapHost, JmapConfig, TempDir) {
         let held = Mock {
             held: 1,
             ..Default::default()
@@ -1787,7 +1777,7 @@ mod tests {
 
         let round = rounds(
             &mut client,
-            leaked(&config, &shutdown),
+            &shutdown,
             &config,
             &mut watched,
             false,
@@ -1804,13 +1794,7 @@ mod tests {
         watched.state = String::from("s1");
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let news = subscribe(
-            leaked(&config, &shutdown),
-            &config,
-            &[watched],
-            0,
-            &mut None,
-        );
+        let news = subscribe(&shutdown, &config, &[watched], 0, &mut None);
 
         assert!(news.unwrap());
     }
@@ -1897,13 +1881,7 @@ mod tests {
             let mut watched = watched(WatchDomain::Message);
             watched.state = String::from("s1");
             let shutdown = Arc::new(AtomicBool::new(false));
-            let news = subscribe(
-                leaked(&config, &shutdown),
-                &config,
-                &[watched],
-                1,
-                &mut None,
-            );
+            let news = subscribe(&shutdown, &config, &[watched], 1, &mut None);
             sent.send(news.map_err(|err| err.to_string())).unwrap();
         });
 
@@ -1947,13 +1925,7 @@ mod tests {
         watched.state = String::from("s1");
         let shutdown = Arc::new(AtomicBool::new(false));
 
-        let news = subscribe(
-            leaked(&config, &shutdown),
-            &config,
-            &[watched],
-            1,
-            &mut None,
-        );
+        let news = subscribe(&shutdown, &config, &[watched], 1, &mut None);
         assert!(!news.unwrap());
     }
 
@@ -1974,13 +1946,7 @@ mod tests {
         thread::spawn(move || {
             let mut watched = watched(WatchDomain::Message);
             watched.state = String::from("s1");
-            let news = subscribe(
-                leaked(&config, &shutdown),
-                &config,
-                &[watched],
-                3,
-                &mut None,
-            );
+            let news = subscribe(&shutdown, &config, &[watched], 3, &mut None);
             sent.send(news.map_err(|err| err.to_string())).unwrap();
         });
 
@@ -2013,7 +1979,7 @@ mod tests {
         for _ in 0..2 {
             rounds(
                 &mut client,
-                leaked(&config, &shutdown),
+                &shutdown,
                 &config,
                 &mut watched,
                 false,

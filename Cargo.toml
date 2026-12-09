@@ -16,7 +16,7 @@ default = ["rustls-ring", "imap", "jmap", "maildir", "caldav", "carddav", "msgra
 native-tls = ["io-free-hosts/native-tls"]
 rustls-aws = ["io-free-hosts/rustls-aws"]
 rustls-ring = ["io-free-hosts/rustls-ring"]
-imap = ["dep:io-imap", "dep:mime-rs", "dep:rand", "io-free-hosts/net", "io-imap/client", "io-imap/scram", "io-imap/url", "pimalaya-config/net"]
+imap = ["dep:io-imap", "dep:mime-rs", "io-free-hosts/net", "io-free-hosts/random", "io-imap/client", "io-imap/scram", "io-imap/url", "pimalaya-config/net"]
 jmap = ["dep:base64", "dep:io-http", "dep:io-jmap", "io-free-hosts/net", "io-http/client", "io-jmap/client", "pimalaya-config/net"]
 maildir = ["dep:io-maildir", "io-maildir/client", "io-maildir/parser", "io-maildir/std"]
 caldav = ["dep:ceichas", "dep:ical-rs", "dep:io-http", "dep:io-webdav", "dep:jiff", "io-free-hosts/net", "io-http/client", "io-webdav/client", "pimalaya-config/net"]
@@ -75,7 +75,6 @@ log = "0.4"
 mime-rs = { version = "0.2.1", default-features = false, features = ["base64", "encoding", "parser"], optional = true }
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["signal", "terminal"] }
 pimalaya-config = { version = "0.6", default-features = false, features = ["toml"] }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 schemars = "1"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

@@ -57,9 +57,9 @@ const UNREAD: &str = "UNREAD";
 const STARRED: &str = "STARRED";
 
 /// Carillon's HTTP host serving Gmail.
-pub type GmailHost<'a> = HttpHost<'a, GmailSession>;
+pub type GmailHost = HttpHost<GmailSession>;
 
-/// The view a Gmail session opens its connections with, its proxy
+/// The view a Gmail session opens a connection with, its proxy
 /// password resolved through `resolver`, its reads looking at `shutdown`
 /// and waiting [`SILENCE`] at most.
 fn view(
@@ -71,14 +71,15 @@ fn view(
     AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
 }
 
-/// Opens a host for the Gmail API on an app built from `view`, resolving
-/// the token through `resolver`. Nothing is sent yet.
-pub fn open<'a>(
-    view: &'a AppView,
+/// Opens a host for the Gmail API on an app of its own, resolving its
+/// proxy password, then its token, through `resolver`, its reads looking
+/// at `shutdown`. Nothing is sent yet.
+pub fn open(
     config: &GmailConfig,
     resolver: &mut SecretResolver,
-) -> Result<GmailHost<'a>> {
-    let mut app = App::from_view(view);
+    shutdown: &Arc<AtomicBool>,
+) -> Result<GmailHost> {
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
     let token = app.run(|io| resolver.resolve(io, &config.auth.token))?;
     let mut session = GmailSession::new(format!("Bearer {}", token.expose_secret()).into());
 
@@ -98,8 +99,7 @@ pub fn open<'a>(
 /// Opens the connection and resolves the label, which proves the
 /// transport, the token and that the label exists.
 pub fn probe(config: &GmailConfig, resolver: &mut SecretResolver) -> Result<()> {
-    let view = view(config, resolver, &Arc::default())?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, resolver, &Arc::default())?;
     let resolved = resolve_label(&mut client, &config.mailbox);
     resolved.map_err(|err| client.silenced(err))?;
 
@@ -124,9 +124,7 @@ pub fn watch(
     mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
 ) -> Result<()> {
     let interval = interval.unwrap_or(POLL_INTERVAL);
-    let resolver = &mut SecretResolver::new();
-    let view = view(config, resolver, shutdown)?;
-    let mut client = open(&view, config, resolver)?;
+    let mut client = open(config, &mut SecretResolver::new(), shutdown)?;
     let armed = Watched::arm(&mut client, &config.mailbox, cursor.as_deref());
     let mut watched = armed.map_err(|err| client.silenced(err))?;
     let mut wait = cursor.is_none();
@@ -144,7 +142,7 @@ pub fn watch(
         poll::retried(
             &mut client,
             shutdown,
-            || open(&view, config, &mut SecretResolver::new()),
+            || open(config, &mut SecretResolver::new(), shutdown),
             |client| {
                 client.forget_silence();
                 let round = watched.round(client, resolve, &mut on_event);
@@ -438,12 +436,12 @@ mod tests {
     /// The requests a scripted host was written, one string each.
     type Requests = Arc<Mutex<Vec<String>>>;
 
-    fn client(bodies: &[&'static str]) -> (GmailHost<'static>, Requests) {
+    fn client(bodies: &[&'static str]) -> (GmailHost, Requests) {
         let answers: Vec<_> = bodies.iter().map(|body| (OK, *body)).collect();
         scripted(&answers)
     }
 
-    fn scripted(answers: &[(&'static str, &'static str)]) -> (GmailHost<'static>, Requests) {
+    fn scripted(answers: &[(&'static str, &'static str)]) -> (GmailHost, Requests) {
         let (app, requests) = http_script::app(answers);
         let mut session = GmailSession::new(SecretString::from("Bearer token"));
         session.layer.probe = false;

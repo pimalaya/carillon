@@ -30,13 +30,13 @@ use jiff::{Timestamp, tz::TimeZone};
 use log::{trace, warn};
 use pimalaya_config::{
     command::{CommandConfig, Timeout},
-    notify::NotificationTemplate,
+    notify::{Notification, NotificationTemplate},
 };
 use schemars::JsonSchema;
 use serde::Serialize;
 
 #[cfg(alarm)]
-use crate::alarm::AlarmFiring;
+use crate::alarm::{AlarmAction, AlarmFiring};
 use crate::{
     app,
     config::{FlagHook, Hook, ItemHook},
@@ -80,6 +80,10 @@ const ALARM_VARS: &[&str] = &[
 ];
 /// What a birthday hook adds: the date, and the card stating it.
 const BIRTHDAY_VARS: &[&str] = &["uid", "name", "kind", "date", "age", "late"];
+/// The sound an `AUDIO` alarm asks the notification for, from the
+/// freedesktop sound naming specification.
+#[cfg(alarm)]
+const ALARM_SOUND: &str = "alarm-clock-elapsed";
 
 /// Which of its two reactions a hook failed to run.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, JsonSchema)]
@@ -403,8 +407,9 @@ fn insert_party(
 
 /// Fires `on-alarm-trigger` for one firing of an alarm of `collection`.
 ///
-/// Times reach the hook as RFC 3339 in the system's zone. Hands back the
-/// reactions that failed and the command to run.
+/// Times reach the hook as RFC 3339 in the system's zone, and an `AUDIO`
+/// alarm's notification asks for the freedesktop alarm sound. Hands back
+/// the reactions that failed and the command to run.
 #[cfg(alarm)]
 pub fn run_alarm(
     hook: &ItemHook,
@@ -434,11 +439,12 @@ pub fn run_alarm(
         firing.at.map(|at| rfc3339(at, &zone)).unwrap_or_default(),
     );
 
-    fire(
+    fire_with(
         hook.notify.as_ref(),
         hook.command.as_ref(),
         hook.timeout,
         &vars,
+        alarm_sound(firing),
     )
 }
 
@@ -488,18 +494,36 @@ pub fn rfc3339(instant: i64, zone: &TimeZone) -> String {
     }
 }
 
-/// Shows the notification a hook can carry and hands back its command,
-/// with the variables.
+/// The sound the notification of `firing` asks for: the freedesktop alarm
+/// sound for an `AUDIO` alarm, none otherwise.
+#[cfg(alarm)]
+fn alarm_sound(firing: &AlarmFiring) -> Option<&'static str> {
+    (firing.action == AlarmAction::Audio).then_some(ALARM_SOUND)
+}
+
+/// Shows the notification a hook can carry and hands back its command.
 fn fire(
     notify: Option<&NotificationTemplate>,
     command: Option<&CommandConfig>,
     timeout: Option<Timeout>,
     vars: &BTreeMap<&'static str, String>,
 ) -> HookFired {
+    fire_with(notify, command, timeout, vars, None)
+}
+
+/// Shows the notification a hook can carry, asking for `sound` when one
+/// is given, and hands back its command with the variables.
+fn fire_with(
+    notify: Option<&NotificationTemplate>,
+    command: Option<&CommandConfig>,
+    timeout: Option<Timeout>,
+    vars: &BTreeMap<&'static str, String>,
+    sound: Option<&'static str>,
+) -> HookFired {
     let mut failures = Vec::new();
 
     if let Some(notify) = notify
-        && let Err(error) = fire_notification(notify, vars)
+        && let Err(error) = fire_notification(notify, vars, sound)
     {
         let reaction = HookReaction::Notify;
         failures.push(HookFailure { reaction, error });
@@ -517,19 +541,33 @@ fn fire(
     HookFired { failures, command }
 }
 
-/// Expands the template and sends the desktop notification through the
-/// notify module of an app of its own.
+/// Expands the template and sends the desktop notification, asking for
+/// `sound` when one is given, through the notify module of an app of its
+/// own.
 fn fire_notification(
     template: &NotificationTemplate,
     vars: &BTreeMap<&'static str, String>,
+    sound: Option<&'static str>,
 ) -> Result<()> {
-    let notification = template.render(|name| vars.get(name).cloned())?;
+    let notification = notification(template, vars, sound)?;
 
     if let Err(err) = app::boot().run(|io| notification.send(io)) {
         bail!("Cannot show notification: {err}");
     }
 
     Ok(())
+}
+
+/// The notification `template` expands to with `vars`, asking for `sound`
+/// when one is given.
+fn notification(
+    template: &NotificationTemplate,
+    vars: &BTreeMap<&'static str, String>,
+    sound: Option<&'static str>,
+) -> Result<Notification> {
+    let mut notification = template.render(|name| vars.get(name).cloned())?;
+    notification.sound_name = sound.map(String::from);
+    Ok(notification)
 }
 
 /// Whether `flag` matches one of the filter's names, with or without an
@@ -718,6 +756,40 @@ mod tests {
             .as_second();
 
         assert_eq!("2026-11-05T08:45:00+01:00", rfc3339(instant, &zone));
+    }
+
+    /// The notification of an `AUDIO` alarm asks for the freedesktop alarm
+    /// sound, that of a `DISPLAY` one for none.
+    #[cfg(alarm)]
+    #[test]
+    fn an_audio_alarm_notification_asks_for_the_alarm_sound() {
+        use crate::alarm::AlarmKind;
+
+        let firing = |action| AlarmFiring {
+            id: String::from("/cal/work/standup.ics"),
+            etag: None,
+            uid: String::from("standup"),
+            kind: AlarmKind::Event,
+            summary: None,
+            alarm: 0,
+            alarm_uid: None,
+            over: None,
+            occurrence: None,
+            repeat: 0,
+            action,
+            trigger: 0,
+            at: None,
+        };
+        let template = notified("$uid");
+        let vars = BTreeMap::from([("uid", String::from("standup"))]);
+
+        let audio = alarm_sound(&firing(AlarmAction::Audio));
+        let audio = notification(&template, &vars, audio).unwrap();
+        assert_eq!(Some("alarm-clock-elapsed"), audio.sound_name.as_deref());
+
+        let display = alarm_sound(&firing(AlarmAction::Display));
+        let display = notification(&template, &vars, display).unwrap();
+        assert_eq!(None, display.sound_name);
     }
 
     #[cfg(alarm)]
