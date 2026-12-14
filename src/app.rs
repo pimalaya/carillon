@@ -1,13 +1,13 @@
 //! # App
 //!
 //! The catalogue carillon runs every coroutine on, declared with io-free's
-//! `app!`: io-free-hosts' environment, file system and process modules,
-//! which the configuration loader and the secret commands ask, the notify
-//! module the hooks show their notifications through, and, in a build
-//! with a network backend, carillon's own [`net`] module. IMAP adds the
-//! [`time`] module its watch sleeps on, io-imap's tags, io-free-hosts'
-//! random module its SCRAM client nonce is drawn from and the [`watch`]
-//! module its changes reach.
+//! `app!`: the std hosts of the environment, the file system and the
+//! processes (io-env-std, io-fs-std, io-process-std), which the
+//! configuration loader and the secret commands ask, the notify module the
+//! hooks show their notifications through, and, in a build with a network
+//! backend, carillon's own [`net`] module. IMAP adds the [`time`] module
+//! its watch sleeps on, io-random-std, which draws its command tags and
+//! its SCRAM client nonce, and the [`watch`] module its changes reach.
 //!
 //! An [`App`] is built from an [`AppView`]: one backend's TLS and proxy
 //! tables as its network profile, the silence its reads wait at most and
@@ -18,8 +18,8 @@
 //! notifications, Maildir). The modules share the view, so an app
 //! borrows none.
 //!
-//! With the `notify` cargo feature, `notify` names the libdbus module on
-//! Linux and the BSDs, the notify-rust one on macOS and Windows (their own
+//! With the `notify` cargo feature, `notify` names io-notify-dbus on
+//! Linux and the BSDs, io-notify-rust on macOS and Windows (their own
 //! notification centres); without it, the `unbuilt` one.
 
 #[cfg(network)]
@@ -41,16 +41,18 @@ use std::{
 #[cfg(network)]
 use anyhow::Result;
 #[cfg(network)]
-use io_free::{net::connect::NetProfile, run::Run};
+use io_free::run::Run;
 #[cfg(network)]
-use io_free_hosts::net::{proxy::NetProxy, view::NetView};
+use io_net::connect::NetProfile;
+#[cfg(network)]
+use io_net_std::{proxy::NetProxy, view::NetView};
 #[cfg(all(
     feature = "notify",
     not(any(target_os = "macos", target_os = "windows"))
 ))]
-use io_free_hosts::notify::dbus as notify;
+use io_notify_dbus as notify;
 #[cfg(all(feature = "notify", any(target_os = "macos", target_os = "windows")))]
-use io_free_hosts::notify::rust as notify;
+use io_notify_rust as notify;
 #[cfg(network)]
 use pimalaya_config::{
     net::{ProxyConfig, TlsConfig, profile_view},
@@ -65,29 +67,29 @@ use crate::app::unbuilt as notify;
 #[cfg(all(network, feature = "imap"))]
 io_free::app! {
     net: crate::app::net;
-    env: io_free_hosts::env::std;
-    fs: io_free_hosts::fs::std;
-    process: io_free_hosts::process::std;
+    env: io_env_std;
+    fs: io_fs_std;
+    process: io_process_std;
     notify: crate::app::notify;
     time: crate::app::time;
-    random: io_free_hosts::random;
+    random: io_random_std;
     watch: crate::app::watch;
 }
 
 #[cfg(all(network, not(feature = "imap")))]
 io_free::app! {
     net: crate::app::net;
-    env: io_free_hosts::env::std;
-    fs: io_free_hosts::fs::std;
-    process: io_free_hosts::process::std;
+    env: io_env_std;
+    fs: io_fs_std;
+    process: io_process_std;
     notify: crate::app::notify;
 }
 
 #[cfg(not(network))]
 io_free::app! {
-    env: io_free_hosts::env::std;
-    fs: io_free_hosts::fs::std;
-    process: io_free_hosts::process::std;
+    env: io_env_std;
+    fs: io_fs_std;
+    process: io_process_std;
     notify: crate::app::notify;
 }
 

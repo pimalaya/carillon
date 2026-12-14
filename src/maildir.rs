@@ -98,7 +98,7 @@ pub fn probe(config: &MaildirConfig, collection: &str) -> Result<()> {
     Ok(())
 }
 
-/// One Maildir store and the app its operations run on, io-free-hosts'
+/// One Maildir store and the app its operations run on, io-fs-std's
 /// file system module answering io-maildir's requests.
 struct MaildirHost {
     app: App<'static>,

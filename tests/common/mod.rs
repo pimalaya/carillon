@@ -29,7 +29,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use io_free_hosts::net::view::NetView;
+use io_net_std::view::NetView;
 use io_oauth::{
     client::{Oauth20Run, Oauth20Session},
     rfc6749::client_credentials::*,
@@ -79,9 +79,9 @@ impl AsRef<Arc<NetView>> for Net {
 }
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    time: io_free_hosts::time::std;
+    net: io_net_std;
+    env: io_env_std;
+    time: io_time_std;
 }
 
 /// An app the suites run the protocol crates' commands on.

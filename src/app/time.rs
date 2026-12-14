@@ -13,10 +13,9 @@ use io_free::{
     app::{self, Serve},
     buffer::HostBuffers,
     pump::Answer,
-    slot,
-    time::{Time, TimeInterrupted, TimeIo, TimeNow, TimeSleep, TimeYield},
     vocab::Yields,
 };
+use io_time::{Time, TimeInterrupted, TimeIo, TimeNow, TimeSleep, TimeSlot, TimeYield};
 
 use crate::{app::AppView, poll};
 
@@ -39,7 +38,7 @@ impl app::Module<'_> for AppTime {
     }
 }
 
-/// Serves io-free's time group, a sleep ending early at a shutdown with
+/// Serves io-time's time group, a sleep ending early at a shutdown with
 /// [`TimeInterrupted`].
 impl<V: TimeIo> Serve<Time, V> for AppTime {
     fn serve<B: HostBuffers>(&mut self, ask: TimeYield, answer: Answer<'_, V, B>) {
@@ -63,4 +62,4 @@ impl<V: TimeIo> Serve<Time, V> for AppTime {
 pub type Module<'a> = AppTime;
 
 /// Its slot.
-pub type Slot = slot::Time;
+pub type Slot = TimeSlot;

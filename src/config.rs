@@ -56,8 +56,9 @@ use std::{
 #[cfg(any(dav, feature = "jmap"))]
 use anyhow::bail;
 use anyhow::{Context, Result};
-use io_free::{fs::path::FsPath, run::Run};
-use io_free_hosts::fs::std::fs_path_from_std;
+use io_free::run::Run;
+use io_fs::path::FsPath;
+use io_fs_std::fs_path_from_std;
 #[cfg(birthday)]
 use jiff::civil::Time;
 #[cfg(network)]

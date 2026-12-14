@@ -1,6 +1,6 @@
 //! # Net
 //!
-//! Carillon's net module: io-free-hosts' [`NetHostStd`], deciding each
+//! Carillon's net module: io-net-std's [`NetHostStd`], deciding each
 //! connection's route from the [`AppView`], each read cut in slices of
 //! [`SLICE`] that look at the shutdown flag.
 //!
@@ -22,20 +22,19 @@ use std::{
     time::{Duration, Instant},
 };
 
+use io_env::EnvGet;
 use io_free::{
     app::{self, Serve},
-    buffer::HostBuffers,
-    env::EnvGet,
+    buffer::{Handle, HostBuffers},
     io::Io,
-    net::{
-        Handle, Net, NetError, NetIo, NetOpenIo, NetRead, NetYield, datagram::DatagramIo,
-        tls::NetTlsAccept,
-    },
     pump::Answer,
-    slot,
     vocab::{Vocab, Yields},
 };
-use io_free_hosts::net::std::NetHostStd;
+use io_net::{
+    Net, NetAnswer, NetError, NetIo, NetOpenIo, NetRead, NetSlot, NetYield, datagram::DatagramIo,
+    tls::NetTlsAccept,
+};
+use io_net_std::NetHostStd;
 
 use crate::app::AppView;
 #[cfg(all(test, api))]
@@ -157,7 +156,7 @@ impl app::Module<'_> for AppNet {
     }
 }
 
-/// Serves io-free's network group as io-free-hosts' module does, a read
+/// Serves io-net's network group as io-net-std's module does, a read
 /// asking no zero timeout in slices.
 impl<V> Serve<Net, V> for AppNet
 where
@@ -214,7 +213,7 @@ where
 pub type Module<'a> = AppNet;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;
 
 /// A server that sent nothing for as long as its app allows.
 #[derive(Clone, Copy, Debug)]
@@ -230,7 +229,7 @@ impl Error for NetSilent {}
 
 /// What answers the network: sockets, or a script in a test.
 enum AppNetHost {
-    /// io-free-hosts' module, over real sockets.
+    /// io-net-std's module, over real sockets.
     Std(NetHostStd),
     /// A script answering canned responses.
     #[cfg(all(test, api))]
@@ -246,14 +245,12 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use io_free::{
-        net::{
-            NetError, ReadView,
-            connect::{NetEndpoint, NetProfile},
-        },
-        run::Run,
+    use io_free::{buffer::ReadView, run::Run};
+    use io_net::{
+        NetAsk, NetError,
+        connect::{NetEndpoint, NetProfile},
     };
-    use io_free_hosts::net::proxy::NetProxy;
+    use io_net_std::proxy::NetProxy;
 
     use crate::{
         app::{App, AppView, net::*},

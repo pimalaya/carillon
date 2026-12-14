@@ -7,11 +7,10 @@
 use io_free::{
     app::{self, Serve},
     buffer::HostBuffers,
-    notify::{NotifySend, NotifySendError, NotifySendParams},
     pump::Answer,
-    slot,
     vocab::Yields,
 };
+use io_notify::{NotifySend, NotifySendError, NotifySendParams, NotifySlot};
 
 /// Shows no notification.
 pub struct NotifyUnbuilt;
@@ -37,4 +36,4 @@ impl<V: Yields<NotifySend>> Serve<NotifySend, V> for NotifyUnbuilt {
 pub type Module<'a> = NotifyUnbuilt;
 
 /// Its slot.
-pub type Slot = slot::Notify;
+pub type Slot = NotifySlot;

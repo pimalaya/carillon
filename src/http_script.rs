@@ -11,14 +11,14 @@ use std::{
 };
 
 use io_free::{
-    buffer::HostBuffers,
-    net::{
-        Handle, NetClose, NetError, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetOpen},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
     vocab::Yields,
+};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetRead, NetWrite, NetYield,
+    connect::{NetConnect, NetOpen},
+    tls::NetTlsUpgrade,
 };
 
 use crate::app::{self, App};
@@ -87,8 +87,7 @@ impl Script {
                 request.push_str(&String::from_utf8_lossy(&params.bytes));
                 answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
             }
-            NetYield::Close(handle) => {
-                answer.buffers().remove(handle);
+            NetYield::Close(_) => {
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             NetYield::Read(params) => {
