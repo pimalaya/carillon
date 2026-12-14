@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - A JMAP event stream lost before its head is opened again quietly, as one lost later is.
 - ALPN is offered under native-tls too, as `alpn` says.
 - Error texts read one level per message; codes and exit statuses are unchanged.
-- The TLS features forward to io-net-std alone, and `vendored` to io-net-std, io-notify-dbus and io-pimdir.
+- The TLS features forward to io-net-std alone, and only when a network backend is built, so a build without one builds no network host; `vendored` forwards to io-net-std, io-notify-dbus and io-pimdir.
 - The minimum Rust version is 1.92.
 
 ### Fixed

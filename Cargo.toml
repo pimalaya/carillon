@@ -13,9 +13,9 @@ repository = "https://github.com/pimalaya/carillon"
 
 [features]
 default = ["rustls-ring", "imap", "jmap", "maildir", "caldav", "carddav", "msgraph", "gmail", "gcal", "gpeople", "pimdir", "notify", "vendored"]
-native-tls = ["io-net-std/native-tls"]
-rustls-aws = ["io-net-std/rustls-aws"]
-rustls-ring = ["io-net-std/rustls-ring"]
+native-tls = ["io-net-std?/native-tls"]
+rustls-aws = ["io-net-std?/rustls-aws"]
+rustls-ring = ["io-net-std?/rustls-ring"]
 imap = ["dep:io-imap", "dep:io-net", "dep:io-net-std", "dep:io-random-std", "dep:io-time", "dep:mime-rs", "io-imap/client", "io-imap/scram", "io-imap/url", "pimalaya-config/net"]
 jmap = ["dep:base64", "dep:io-http", "dep:io-jmap", "dep:io-net", "dep:io-net-std", "io-http/client", "io-jmap/client", "pimalaya-config/net"]
 maildir = ["dep:io-maildir", "io-maildir/client", "io-maildir/parser", "io-maildir/std"]
