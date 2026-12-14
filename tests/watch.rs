@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, from_str, json};
 use tempfile::TempDir;
 
 /// How long a line may take to come.
@@ -69,7 +69,7 @@ impl Watch {
 
     /// The next line as JSON.
     fn json(&self) -> Value {
-        serde_json::from_str(&self.line()).unwrap()
+        from_str(&self.line()).unwrap()
     }
 
     /// Sends SIGINT, then returns every line left and the exit status.
@@ -135,11 +135,11 @@ fn a_json_watch_prints_events_then_one_result_on_sigint() {
     assert_eq!(status, Some(0), "{rest:?}");
     let (result, events) = rest.split_last().expect("a result line");
     for event in events {
-        let event: Value = serde_json::from_str(event).unwrap();
+        let event: Value = from_str(event).unwrap();
         assert!(event.get("event").is_some(), "{event}");
     }
-    let result: Value = serde_json::from_str(result).unwrap();
-    assert_eq!(result, serde_json::json!({ "stoppedBy": "signal" }));
+    let result: Value = from_str(result).unwrap();
+    assert_eq!(result, json!({ "stoppedBy": "signal" }));
 }
 
 #[test]
@@ -184,7 +184,7 @@ fn a_hook_printing_to_stdout_reaches_stderr() {
     let (rest, status) = watch.interrupt();
     assert_eq!(status, Some(0), "{rest:?}");
     for line in &rest {
-        let value: Value = serde_json::from_str(line).expect(line);
+        let value: Value = from_str(line).expect(line);
         assert!(value.is_object(), "{line}");
     }
 
@@ -212,7 +212,7 @@ fn a_slow_hook_holds_neither_the_watch_nor_its_shutdown() {
 
     fs::write(format!("{root}/new/1700000000.2.carillon"), "\r\n").unwrap();
     let second = watch.lines.recv_timeout(Duration::from_secs(5));
-    let second: Value = serde_json::from_str(&second.expect("a second change in time")).unwrap();
+    let second: Value = from_str(&second.expect("a second change in time")).unwrap();
     assert_eq!(second["event"], "changed", "{second}");
 
     let stopping = Instant::now();

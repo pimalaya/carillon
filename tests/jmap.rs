@@ -2,7 +2,7 @@
 //! Fastmail for mail. Ignored by default.
 //!
 //! Each watches throwaway collections and checks every hook a change to
-//! them should fire (see tests/common). Every change is made through
+//! them should fire (see the `live` module). Every change is made through
 //! plain JMAP method calls, io-jmap writing no calendar event. Everything
 //! a run creates is named `carillon-live-<millis>` and deleted however
 //! the run ends.
@@ -23,8 +23,6 @@
 
 #![cfg(feature = "jmap")]
 
-mod common;
-
 use std::env;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -35,7 +33,7 @@ use io_jmap::{
 use serde_json::{Value, from_str, json};
 use url::Url;
 
-use crate::common::*;
+use crate::live::*;
 
 /// The session endpoint tests/stalwart.sh exposes.
 const STALWART_SERVER: &str = "http://localhost:8082/jmap/session";
@@ -343,4 +341,223 @@ fn fastmail_mail_is_pushed() {
             jmap.destroy("Mailbox/set", &mailbox, remove_mail);
         },
     );
+}
+
+/// What the live tests run carillon with: a [`Watcher`], one `carillon
+/// watch` running in the background on a throwaway collection, its hooks
+/// appending to a file the test reads. Each live suite holds its own
+/// copy: test binaries share no helper.
+mod live {
+    use std::{
+        cell::Cell,
+        fs,
+        panic::{self, AssertUnwindSafe},
+        process::{Child, Command, Stdio},
+        sync::{Arc, LazyLock},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    use io_free::app;
+    use io_net_std::view::NetView;
+    use tempfile::{TempDir, tempdir};
+
+    /// The account name every watcher's configuration declares.
+    const ACCOUNT: &str = "live";
+
+    /// The environment variable the configured token command prints.
+    const TOKEN_VAR: &str = "CARILLON_LIVE_TOKEN";
+
+    /// How long the baseline, or a change reaching its hook, may take: the
+    /// providers acknowledge a write before every change feed shows it.
+    const SETTLE: Duration = Duration::from_secs(120);
+
+    /// The network settings the suites make their changes with: the default
+    /// TLS and the system's proxy.
+    static NET: LazyLock<Net> = LazyLock::new(|| Net(Arc::default()));
+
+    /// What [`App::new`] takes: the shared network settings.
+    struct Net(Arc<NetView>);
+
+    impl AsRef<Arc<NetView>> for Net {
+        fn as_ref(&self) -> &Arc<NetView> {
+            &self.0
+        }
+    }
+
+    app! {
+        net: io_net_std;
+        env: io_env_std;
+        time: io_time_std;
+    }
+
+    /// An app the suites run the protocol crates' commands on.
+    pub fn app() -> App<'static> {
+        App::new(&*NET)
+    }
+
+    /// The app of a suite's own session beside the `session` its protocol
+    /// crate's commands are lent.
+    pub struct Live<S> {
+        /// The app the commands run on.
+        pub app: App<'static>,
+        /// What the commands are lent.
+        pub session: S,
+    }
+
+    /// A name no earlier run used, for every resource a run creates.
+    pub fn tag() -> String {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+
+        format!("carillon-live-{millis}")
+    }
+
+    /// One `carillon watch` on the live account, killed when dropped.
+    pub struct Watcher {
+        dir: TempDir,
+        child: Child,
+        /// How many hook lines the test has already consumed.
+        seen: Cell<usize>,
+    }
+
+    impl Watcher {
+        /// Starts a watch on an account holding one `backend` block, made of
+        /// `block` and one hook per name in `hooks`, and waits until its
+        /// `collections` are read: what changes from there is news.
+        ///
+        /// `secret` is what `printenv CARILLON_LIVE_TOKEN` prints, for the
+        /// block's credential command to read. Each hook appends a line naming
+        /// itself, the item id, and the subject and flag where its event
+        /// carries them.
+        pub fn start_with(
+            backend: &str,
+            block: &str,
+            hooks: &[&str],
+            secret: &str,
+            collections: usize,
+        ) -> Self {
+            let dir = tempdir().unwrap();
+            let events = dir.path().join("events");
+
+            let hooks: String = hooks
+                .iter()
+                .map(|hook| {
+                    format!(
+                        "{backend}.hooks.{hook}.command = 'echo \"{hook} $id $subject $flag\" >> {}'\n",
+                        events.display(),
+                    )
+                })
+                .collect();
+            let config = format!("[accounts.{ACCOUNT}]\n{block}\n{hooks}");
+            fs::write(dir.path().join("config.toml"), config).unwrap();
+            fs::write(&events, "").unwrap();
+
+            let child = Command::new(env!("CARGO_BIN_EXE_carillon"))
+                .arg("-c")
+                .arg(dir.path().join("config.toml"))
+                .arg("--log-file")
+                .arg(dir.path().join("log"))
+                .args(["-a", ACCOUNT, "-b", backend, "watch"])
+                .env("RUST_LOG", "carillon=debug")
+                .env(TOKEN_VAR, secret)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn carillon");
+
+            let watcher = Self {
+                dir,
+                child,
+                seen: Cell::new(0),
+            };
+
+            // NOTE: each backend logs `watching <backend> …` once it holds the
+            // picture of a collection, the info line before it naming no
+            // backend first.
+            let armed = format!("watching {backend} ");
+            watcher.until("the watch reads its collections", || {
+                watcher.log().matches(&armed).count() >= collections
+            });
+
+            watcher
+        }
+
+        /// Waits for the next line `hook` appends, and hands it back.
+        ///
+        /// Lines are consumed in order, so a test waiting for an arrival,
+        /// then a flag, then a removal reads each after the one before.
+        pub fn wait_for(&self, hook: &str, what: &str) -> String {
+            let prefix = format!("{hook} ");
+            let mut found = None;
+
+            self.until(what, || {
+                let events = fs::read_to_string(self.dir.path().join("events")).unwrap();
+                let lines: Vec<&str> = events.lines().collect();
+                let next = lines
+                    .iter()
+                    .enumerate()
+                    .skip(self.seen.get())
+                    .find(|(_, line)| line.starts_with(&prefix));
+
+                match next {
+                    Some((index, line)) => {
+                        self.seen.set(index + 1);
+                        found = Some(line.to_string());
+                        true
+                    }
+                    None => false,
+                }
+            });
+
+            found.unwrap()
+        }
+
+        /// Polls `check` until it holds, failing with the watch's own log.
+        fn until(&self, what: &str, mut check: impl FnMut() -> bool) {
+            let deadline = Instant::now() + SETTLE;
+
+            while !check() {
+                if Instant::now() > deadline {
+                    let events = fs::read_to_string(self.dir.path().join("events")).unwrap();
+                    panic!(
+                        "timed out waiting until {what}\n--- hooks ---\n{events}\n--- log ---\n{}",
+                        self.log(),
+                    );
+                }
+
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        /// The watch's log so far.
+        fn log(&self) -> String {
+            fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Runs `body`, then `cleanup` whichever way `body` went, and only then
+    /// re-raises a panic `body` may have raised, so a failed run leaves
+    /// nothing behind on the live account.
+    pub fn with_cleanup(body: impl FnOnce(), cleanup: impl FnOnce()) {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(body));
+
+        if panic::catch_unwind(AssertUnwindSafe(cleanup)).is_err() {
+            eprintln!("WARNING: cleanup failed, the live account may hold leftovers");
+        }
+
+        if let Err(payload) = outcome {
+            panic::resume_unwind(payload);
+        }
+    }
 }

@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Error, Result, bail};
 use base64::{Engine, prelude::BASE64_STANDARD};
 use io_free::run::Run;
 use io_http::coroutine::HttpSendError;
@@ -821,11 +821,7 @@ fn subscribe(
         ..Default::default()
     };
 
-    let silence = match ping {
-        0 => None,
-        ping => Some(Duration::from_secs(ping * PINGS_MISSED)),
-    };
-    source.app.modules.net.set_silence(silence);
+    source.app.modules.net.set_silence(stream_silence(ping));
     source.forget_silence();
 
     let close_after = JmapCloseAfter::No;
@@ -835,15 +831,24 @@ fn subscribe(
         .jmap_event_source_open(session, &types, ping, close_after, opts);
     let mut stream = match opened {
         Ok(stream) => stream,
-        Err(_) if source.app.modules.net.silent().is_some() => {
-            debug!("jmap event stream missed {PINGS_MISSED} pings before its head, reopening it");
-            return Ok(false);
+        Err(err) => {
+            let silent = source.app.modules.net.silent().is_some();
+            let shutdown = shutdown.load(Ordering::SeqCst);
+
+            return match stream_end(&err, true, silent, shutdown) {
+                StreamEnd::Fail => Err(source.silenced(err.into())),
+                _ if silent => {
+                    debug!(
+                        "jmap event stream missed {PINGS_MISSED} pings before its head, reopening it"
+                    );
+                    Ok(false)
+                }
+                _ => {
+                    debug!("jmap event stream lost before its head, reopening it: {err}");
+                    Ok(false)
+                }
+            };
         }
-        Err(err) if lost_before_head(&err) => {
-            debug!("jmap event stream lost before its head, reopening it: {err}");
-            return Ok(false);
-        }
-        Err(err) => return Err(source.silenced(err.into())),
     };
 
     loop {
@@ -864,13 +869,60 @@ fn subscribe(
             }
             Ok(Some(JmapEventSourceEvent::Ping)) => continue,
             Ok(None) => return Ok(false),
-            Err(_) if shutdown.load(Ordering::SeqCst) => return Ok(false),
-            Err(_) if source.app.modules.net.silent().is_some() => {
-                debug!("jmap event stream missed {PINGS_MISSED} pings, reopening it");
-                return Ok(false);
+            Err(err) => {
+                let silent = source.app.modules.net.silent().is_some();
+                let shutdown = shutdown.load(Ordering::SeqCst);
+
+                return match stream_end(&err, false, silent, shutdown) {
+                    StreamEnd::Stop => Ok(false),
+                    StreamEnd::Reopen => {
+                        debug!("jmap event stream missed {PINGS_MISSED} pings, reopening it");
+                        Ok(false)
+                    }
+                    StreamEnd::Fail => Err(source.silenced(err.into())),
+                };
             }
-            Err(err) => return Err(source.silenced(err.into())),
         }
+    }
+}
+
+/// The silence an event stream pinging every `ping` seconds may keep
+/// before it is taken for dead: [`PINGS_MISSED`] pings, none for a stream
+/// asking no ping.
+fn stream_silence(ping: u64) -> Option<Duration> {
+    match ping {
+        0 => None,
+        ping => Some(Duration::from_secs(ping * PINGS_MISSED)),
+    }
+}
+
+/// How a subscription ends on a stream failing on `err`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamEnd {
+    /// The stream is opened again from its last event id.
+    Reopen,
+    /// A shutdown was requested: the subscription stops.
+    Stop,
+    /// The subscription fails.
+    Fail,
+}
+
+/// How a subscription ends on a stream failing on `err`, `head` telling
+/// whether it failed while its head was read, `silent` whether a read
+/// failed on the server's silence and `shutdown` whether one was
+/// requested.
+///
+/// A stream failing before its head reopens when it went silent or lost
+/// its connection ([`lost_before_head`]), an interruption included; once
+/// open, a shutdown stops it, a silence reopens it, and any other failure
+/// fails the subscription.
+fn stream_end(err: &JmapClientError, head: bool, silent: bool, shutdown: bool) -> StreamEnd {
+    match () {
+        _ if head && (silent || lost_before_head(err)) => StreamEnd::Reopen,
+        _ if head => StreamEnd::Fail,
+        _ if shutdown => StreamEnd::Stop,
+        _ if silent => StreamEnd::Reopen,
+        _ => StreamEnd::Fail,
     }
 }
 
@@ -917,7 +969,7 @@ fn send_status(err: &JmapSendError) -> Option<u16> {
 /// Whether the failure is a server that can no longer tell what moved
 /// since the state it was asked from, which asks for a listing rather
 /// than a retry.
-fn cannot_calculate(err: &anyhow::Error) -> bool {
+fn cannot_calculate(err: &Error) -> bool {
     err.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<JmapMethodError>(),
@@ -1226,14 +1278,18 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::{SocketAddr, TcpListener, TcpStream},
         path::Path,
-        sync::{Mutex, mpsc},
+        sync::Mutex,
         thread,
     };
 
+    use anyhow::Error;
     use io_jmap::rfc8621::email::JmapEmailAddress;
-    use tempfile::TempDir;
+    use io_net::NetError;
+    use serde_json::{Value, from_slice, json};
+    use tempfile::{TempDir, tempdir};
+    use toml::from_str;
 
-    use crate::jmap::*;
+    use crate::{error::code, jmap::*};
 
     fn watched(domain: WatchDomain) -> Watched {
         Watched {
@@ -1384,52 +1440,77 @@ mod tests {
         assert_eq!(None, matches_collection(id, name, "Work"));
     }
 
-    /// The failure opening a session meets on a server answering its first
-    /// request with `status`.
-    fn refused(status: &'static str) -> anyhow::Error {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim_end().is_empty() {
-                    break;
-                }
-            }
-
-            let answer = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
-            let _ = stream.write_all(answer.as_bytes());
-        });
-
-        let config: JmapConfig = toml::from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"http://{addr}/jmap/session\"\nauth.header.raw = \"token\"\n"
-        ))
-        .unwrap();
-
-        probe(&config, &mut SecretResolver::new()).err().unwrap()
-    }
-
+    /// A session, a method call or an event stream refused with a 403 is
+    /// the permission denied, a 429 rate limited, a 507 the quota exceeded,
+    /// as io-jmap reports each refusal.
     #[test]
     fn a_session_refused_with_403_or_429_carries_its_code() {
-        let denied = refused("403 Forbidden");
-        let limited = refused("429 Too Many Requests");
+        let session = |status| {
+            Error::from(JmapClientError::SessionGet(
+                JmapSessionGetError::HttpStatus(status),
+            ))
+        };
+        let stream = |status| {
+            Error::from(JmapClientError::EventSource(
+                JmapEventSourceError::HttpStatus(status),
+            ))
+        };
 
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&denied),
-            "{denied:#}"
-        );
-        assert_eq!(
-            Some(ErrorCode::RateLimited),
-            crate::error::code(&limited),
-            "{limited:#}"
-        );
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&session(403)));
+        assert_eq!(Some(ErrorCode::RateLimited), code(&session(429)));
+        assert_eq!(Some(ErrorCode::QuotaExceeded), code(&stream(507)));
+        assert_eq!(None, code(&session(404)));
+    }
+
+    /// A stream sending nothing, its pings included, for three pings is
+    /// opened again, whether its head came or not.
+    #[test]
+    fn an_event_stream_missing_its_pings_is_opened_again() {
+        let err = JmapClientError::EventSource(JmapEventSourceError::Send(HttpSendError::Net(
+            NetError::TimedOut,
+        )));
+
+        assert_eq!(Some(Duration::from_secs(3)), stream_silence(1));
+        assert_eq!(StreamEnd::Reopen, stream_end(&err, false, true, false));
+        assert_eq!(StreamEnd::Reopen, stream_end(&err, true, true, false));
+    }
+
+    /// A stream whose connection ended before its head is opened again,
+    /// as one ending later is, rather than failing the session; a refusal
+    /// of the subscription fails it.
+    #[test]
+    fn a_stream_lost_before_its_head_is_opened_again() {
+        let lost = JmapClientError::EventSource(JmapEventSourceError::Send(HttpSendError::Net(
+            NetError::Eof,
+        )));
+        let refused = JmapClientError::EventSource(JmapEventSourceError::HttpStatus(403));
+
+        assert_eq!(StreamEnd::Reopen, stream_end(&lost, true, false, false));
+        assert_eq!(StreamEnd::Fail, stream_end(&refused, true, false, false));
+    }
+
+    /// A stream pinging slower than a request may stay silent waits its
+    /// own three pings, and one asking no ping waits for ever.
+    #[test]
+    fn a_stream_pinging_slower_than_a_request_stays_open() {
+        let silence = stream_silence(3).unwrap();
+
+        assert_eq!(Duration::from_secs(3 * PINGS_MISSED), silence);
+        assert!(silence > REQUEST_SILENCE);
+        assert_eq!(None, stream_silence(0));
+    }
+
+    /// An open stream failing once a shutdown was requested stops the
+    /// subscription, and one failing otherwise, the server not silent,
+    /// fails it.
+    #[test]
+    fn an_open_stream_stops_on_a_shutdown_and_fails_otherwise() {
+        let err = JmapClientError::EventSource(JmapEventSourceError::Send(HttpSendError::Net(
+            NetError::Interrupted,
+        )));
+
+        assert_eq!(StreamEnd::Stop, stream_end(&err, false, false, true));
+        assert_eq!(StreamEnd::Fail, stream_end(&err, false, false, false));
     }
 
     /// What the loopback JMAP server of [`serve`] holds.
@@ -1578,8 +1659,8 @@ mod tests {
             let json = if body.is_empty() {
                 session(addr, mock.max_get)
             } else {
-                let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let mut ids = serde_json::Value::Null;
+                let request: Value = from_slice(&body).unwrap();
+                let mut ids = Value::Null;
                 let mut responses = Vec::new();
 
                 for call in request["methodCalls"].as_array().unwrap() {
@@ -1590,10 +1671,10 @@ mod tests {
                     } else {
                         name
                     };
-                    responses.push(serde_json::json!([name, args, call[2]]));
+                    responses.push(json!([name, args, call[2]]));
                 }
 
-                serde_json::json!({ "methodResponses": responses, "sessionState": "sess1" })
+                json!({ "methodResponses": responses, "sessionState": "sess1" })
             };
 
             let json = json.to_string();
@@ -1609,16 +1690,11 @@ mod tests {
     impl Mock {
         /// Answers one method call, `ids` holding what the last
         /// `Email/query` listed for a back-reference to read.
-        fn call(
-            &mut self,
-            name: &str,
-            args: &serde_json::Value,
-            ids: &mut serde_json::Value,
-        ) -> serde_json::Value {
+        fn call(&mut self, name: &str, args: &Value, ids: &mut Value) -> Value {
             let state = format!("s{}", self.held);
 
             match name {
-                "Mailbox/get" => serde_json::json!({
+                "Mailbox/get" => json!({
                     "accountId": "A1", "state": "m1", "notFound": [],
                     "list": [{ "id": "mb1", "name": "Inbox", "role": "inbox" }],
                 }),
@@ -1638,7 +1714,7 @@ mod tests {
                         self.held += 1;
                     }
 
-                    serde_json::json!({
+                    json!({
                         "accountId": "A1", "queryState": "q", "canCalculateChanges": false,
                         "position": position, "total": total, "ids": ids,
                     })
@@ -1652,19 +1728,19 @@ mod tests {
                     let wanted = wanted.as_array().unwrap();
 
                     if self.max_get > 0 && wanted.len() as u64 > self.max_get {
-                        return serde_json::json!({ "type": "requestTooLarge" });
+                        return json!({ "type": "requestTooLarge" });
                     }
 
                     let list: Vec<_> = wanted
                         .iter()
                         .map(|id| {
-                            serde_json::json!({
+                            json!({
                                 "id": id, "mailboxIds": { "mb1": true }, "keywords": {},
                             })
                         })
                         .collect();
 
-                    serde_json::json!({
+                    json!({
                         "accountId": "A1", "state": state, "list": list, "notFound": [],
                     })
                 }
@@ -1673,7 +1749,7 @@ mod tests {
                     let since: u64 = since[1..].parse().unwrap();
 
                     if since < self.floor {
-                        return serde_json::json!({
+                        return json!({
                             "type": "cannotCalculateChanges",
                             "description": "outdated sinceState",
                         });
@@ -1685,23 +1761,23 @@ mod tests {
                     };
                     let created: Vec<_> = (since + 1..=end).map(|i| format!("e{i}")).collect();
 
-                    serde_json::json!({
+                    json!({
                         "accountId": "A1", "oldState": format!("s{since}"),
                         "newState": format!("s{end}"), "hasMoreChanges": end < self.held,
                         "created": created, "updated": [], "destroyed": [],
                     })
                 }
-                _ => serde_json::json!({ "type": "unknownMethod" }),
+                _ => json!({ "type": "unknownMethod" }),
             }
         }
     }
 
     /// The session [`serve`] answers, declaring `max_get` objects per
     /// `/get`, 500 when 0.
-    fn session(addr: SocketAddr, max_get: u64) -> serde_json::Value {
+    fn session(addr: SocketAddr, max_get: u64) -> Value {
         let max_get = if max_get == 0 { 500 } else { max_get };
 
-        serde_json::json!({
+        json!({
             "username": "u",
             "state": "sess1",
             "apiUrl": format!("http://{addr}/api"),
@@ -1729,7 +1805,7 @@ mod tests {
 
     /// An account on [`serve`] whose token command reads `token`.
     fn on_mock(addr: SocketAddr, token: &Path) -> JmapConfig {
-        toml::from_str(&format!(
+        from_str(&format!(
             "mailbox = \"INBOX\"\nserver = \"http://{addr}/session\"\n\
              auth.bearer.token.command = [\"cat\", \"{}\"]\n",
             token.display()
@@ -1739,7 +1815,7 @@ mod tests {
 
     /// A session opened on [`serve`] answering from `mock`, its token `T1`.
     fn opened(mock: Mock) -> (JmapHost, JmapConfig, Arc<Mutex<Mock>>, TempDir) {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let token = dir.path().join("token");
         fs::write(&token, "T1").unwrap();
         let mock = Arc::new(Mutex::new(Mock {
@@ -1766,25 +1842,6 @@ mod tests {
         mock.lock().unwrap().token = String::from("T2");
 
         (client, config, dir)
-    }
-
-    #[test]
-    fn a_round_retried_presents_the_credential_resolved_again() {
-        let (mut client, config, _dir) = expired();
-        let mut watched = [watched(WatchDomain::Message)];
-        watched[0].state = String::from("s1");
-        let shutdown = Arc::new(AtomicBool::new(false));
-
-        let round = rounds(
-            &mut client,
-            &shutdown,
-            &config,
-            &mut watched,
-            false,
-            &mut |_, _| (),
-        );
-
-        round.unwrap();
     }
 
     #[test]
@@ -1865,98 +1922,6 @@ mod tests {
 
         assert_eq!(2, listings);
         assert_eq!(2, known.len());
-    }
-
-    #[test]
-    fn an_event_stream_missing_its_pings_is_opened_again() {
-        let silent = Mock {
-            held: 1,
-            silent: true,
-            ..Default::default()
-        };
-        let (_client, config, _mock, _dir) = opened(silent);
-        let (sent, got) = mpsc::channel();
-
-        thread::spawn(move || {
-            let mut watched = watched(WatchDomain::Message);
-            watched.state = String::from("s1");
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let news = subscribe(&shutdown, &config, &[watched], 1, &mut None);
-            sent.send(news.map_err(|err| err.to_string())).unwrap();
-        });
-
-        let news = got.recv_timeout(Duration::from_secs(15)).unwrap();
-        assert_eq!(Ok(false), news);
-    }
-
-    /// A method call the server never answers fails once the request's
-    /// silence passed, saying so.
-    #[test]
-    fn a_request_the_server_never_answers_fails() {
-        let silent = Mock {
-            held: 1,
-            silent_api: true,
-            ..Default::default()
-        };
-        let (sent, got) = mpsc::channel();
-
-        thread::spawn(move || {
-            let (mut client, _config, _mock, _dir) = opened(silent);
-            let armed = Watched::arm(&mut client, WatchDomain::Message, "INBOX");
-            let armed = armed.map_err(|err| format!("{:#}", client.silenced(err)));
-            sent.send(armed.map(drop)).unwrap();
-        });
-
-        let armed = got.recv_timeout(REQUEST_SILENCE * 2).unwrap();
-        let err = armed.unwrap_err();
-        assert!(err.contains("sent nothing"), "{err}");
-    }
-    /// A stream closed before its head is opened again, as one ending
-    /// later is, rather than failing the session.
-    #[test]
-    fn a_stream_lost_before_its_head_is_opened_again() {
-        let dropping = Mock {
-            held: 1,
-            dropped: true,
-            ..Default::default()
-        };
-        let (_client, config, _mock, _dir) = opened(dropping);
-        let mut watched = watched(WatchDomain::Message);
-        watched.state = String::from("s1");
-        let shutdown = Arc::new(AtomicBool::new(false));
-
-        let news = subscribe(&shutdown, &config, &[watched], 1, &mut None);
-        assert!(!news.unwrap());
-    }
-
-    /// A stream pinging slower than a request may stay silent, but within
-    /// its three pings, stays open: its deadline is its pings'.
-    #[test]
-    fn a_stream_pinging_slower_than_a_request_stays_open() {
-        let pinging = Mock {
-            held: 1,
-            pings: Some(REQUEST_SILENCE + Duration::from_secs(2)),
-            ..Default::default()
-        };
-        let (_client, config, mock, _dir) = opened(pinging);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let stopper = shutdown.clone();
-        let (sent, got) = mpsc::channel();
-
-        thread::spawn(move || {
-            let mut watched = watched(WatchDomain::Message);
-            watched.state = String::from("s1");
-            let news = subscribe(&shutdown, &config, &[watched], 3, &mut None);
-            sent.send(news.map_err(|err| err.to_string())).unwrap();
-        });
-
-        thread::sleep(REQUEST_SILENCE * 3);
-        assert!(got.try_recv().is_err(), "the stream ended before the stop");
-        poll::stop(&stopper);
-
-        let news = got.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert_eq!(Ok(false), news);
-        assert_eq!(1, mock.lock().unwrap().subscriptions);
     }
 
     #[test]

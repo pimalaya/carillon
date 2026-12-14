@@ -295,7 +295,14 @@ fn resolve_calendar(client: &mut GcalHost, name: &str) -> Result<String> {
         return Ok(String::from(PRIMARY));
     }
 
-    calendars(client)?
+    find_calendar(calendars(client)?, name)
+}
+
+/// The id of the calendar of `calendars`, each by id and summary, whose
+/// summary is `name`, case-insensitively, or whose id it is, the calendar
+/// not found otherwise.
+fn find_calendar(calendars: Vec<(String, String)>, name: &str) -> Result<String> {
+    calendars
         .into_iter()
         .find(|(id, summary)| id == name || summary.eq_ignore_ascii_case(name))
         .map(|(id, _)| id)
@@ -360,61 +367,45 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use secrecy::SecretString;
+    use anyhow::Error;
+    use io_gcal::v3::send::GcalApiError;
 
-    use crate::{gcal::*, http_script};
+    use crate::{error::code, gcal::*};
 
-    /// A Calendar host on a network answering `answers`.
-    fn scripted(answers: &[(&str, &str)]) -> GcalHost {
-        let (app, _) = http_script::app(answers);
-        let mut session = GcalSession::new(SecretString::from("Bearer token"));
-        session.layer.probe = false;
-
-        HttpHost { app, session }
-    }
-
-    /// The failure a watch meets arming on a named calendar, whose
-    /// listing is answered `status` and `body`.
-    fn refused(status: &'static str, body: &'static str) -> anyhow::Error {
-        let mut client = scripted(&[(status, body)]);
-        Watched::arm(&mut client, "work").err().unwrap()
+    /// The failure of a request the Calendar API answered `status` with
+    /// `body`, as io-gcal reads it.
+    fn refused(status: u16, body: &str) -> Error {
+        let err = GcalApiError::parse(status, body.as_bytes());
+        Error::new(GcalSendError::Api(Box::new(err)))
     }
 
     #[test]
     fn a_403_refusing_the_calendar_is_permission_denied() {
         let err = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":403,"message":"The caller does not have permission","errors":[{"message":"The caller does not have permission","domain":"global","reason":"forbidden"}],"status":"PERMISSION_DENIED"}}"#,
         );
 
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&err),
-            "{err:#}"
-        );
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
     }
 
     #[test]
     fn a_429_or_a_403_naming_a_rate_limit_is_rate_limited() {
         let throttled = refused(
-            "429 Too Many Requests",
+            429,
             r#"{"error":{"code":429,"message":"Rate Limit Exceeded","errors":[{"message":"Rate Limit Exceeded","domain":"usageLimits","reason":"rateLimitExceeded"}]}}"#,
         );
         let limited = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":403,"message":"Calendar usage limits exceeded.","errors":[{"message":"Calendar usage limits exceeded.","domain":"usageLimits","reason":"quotaExceeded"}]}}"#,
         );
 
         assert_eq!(
             Some(ErrorCode::RateLimited),
-            crate::error::code(&throttled),
+            code(&throttled),
             "{throttled:#}"
         );
-        assert_eq!(
-            Some(ErrorCode::RateLimited),
-            crate::error::code(&limited),
-            "{limited:#}"
-        );
+        assert_eq!(Some(ErrorCode::RateLimited), code(&limited), "{limited:#}");
     }
 
     fn event(id: &str, etag: &str, status: Option<GcalEventStatus>) -> GcalEvent {
@@ -467,14 +458,18 @@ mod tests {
     }
 
     /// A calendar the account lists under no summary nor id is the
-    /// calendar not found.
+    /// calendar not found; one listed is found by its summary, whatever its
+    /// case, or by its id.
     #[test]
     fn a_calendar_the_account_lacks_is_calendar_not_found() {
-        let listing = r#"{"items":[{"id":"primary@example.org","summary":"Alice"}]}"#;
-        let mut client = scripted(&[("200 OK", listing)]);
-        let err = resolve_calendar(&mut client, "work").unwrap_err();
+        let listed = || vec![(String::from("primary@example.org"), String::from("Alice"))];
 
-        let code = crate::error::code(&err);
-        assert_eq!(Some(ErrorCode::CalendarNotFound), code, "{err:#}");
+        let err = find_calendar(listed(), "work").unwrap_err();
+        assert_eq!(Some(ErrorCode::CalendarNotFound), code(&err), "{err:#}");
+
+        let alice = find_calendar(listed(), "alice").unwrap();
+        assert_eq!("primary@example.org", alice);
+        let by_id = find_calendar(listed(), "primary@example.org").unwrap();
+        assert_eq!("primary@example.org", by_id);
     }
 }

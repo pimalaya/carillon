@@ -109,26 +109,6 @@ impl Firing {
             ),
         }
     }
-
-    /// The alarm it is, `None` for another kind.
-    #[cfg(all(test, alarm))]
-    pub fn alarm(&self) -> Option<&AlarmFiring> {
-        match self {
-            Self::Alarm(firing) => Some(firing),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
-    }
-
-    /// The birthday it is, `None` for another kind.
-    #[cfg(all(test, birthday))]
-    pub fn birthday(&self) -> Option<&BirthdayFiring> {
-        match self {
-            Self::Birthday(firing) => Some(firing),
-            #[allow(unreachable_patterns)]
-            _ => None,
-        }
-    }
 }
 
 /// What an account fires on the wall clock: the alarms of its calendar,
@@ -287,12 +267,6 @@ impl FiringQueue {
             }
         }
     }
-
-    /// How many firings are queued.
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.queue.len()
-    }
 }
 
 /// The firings an account's watch and its firing thread share.
@@ -432,6 +406,16 @@ mod tests {
         book
     }
 
+    /// The birthday `firing` is, `None` for another kind.
+    #[cfg(birthday)]
+    fn birthday_of(firing: &Firing) -> Option<&BirthdayFiring> {
+        match firing {
+            Firing::Birthday(firing) => Some(firing),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// The days late of each date firing, on the local day `today`.
     #[cfg(birthday)]
     fn late(firings: &[Firing], today: &str) -> Vec<i32> {
@@ -439,7 +423,7 @@ mod tests {
 
         firings
             .iter()
-            .filter_map(|firing| Some(firing.birthday()?.late(today)))
+            .filter_map(|firing| Some(birthday_of(firing)?.late(today)))
             .collect()
     }
 
@@ -454,7 +438,7 @@ mod tests {
 
         assert_eq!(vec![0], late(&pass.due, "2026-11-27"));
         assert!(pass.late.is_empty());
-        assert_eq!(Some(36), pass.due[0].birthday().unwrap().age);
+        assert_eq!(Some(36), birthday_of(&pass.due[0]).unwrap().age);
     }
 
     #[cfg(birthday)]
@@ -480,7 +464,7 @@ mod tests {
         let book = birthday(5);
         let mut queue = FiringQueue::new(at("2026-11-23T08:00:00+01:00"));
         queue.pass(&book, true, at("2026-11-23T08:00:00+01:00"));
-        assert_eq!(0, queue.len());
+        assert_eq!(0, queue.queue.len());
 
         let pass = queue.pass(&book, false, at("2026-11-29T08:00:00+01:00"));
 

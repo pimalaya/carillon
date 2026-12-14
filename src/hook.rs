@@ -582,7 +582,13 @@ fn matches_filter(hook: &FlagHook, flag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::hook::*;
+    #[cfg(all(any(alarm, birthday), unix))]
+    use std::{fs, thread, time::Duration};
+
+    #[cfg(all(any(alarm, birthday), unix))]
+    use tempfile::tempdir;
+
+    use crate::{event::WatchDomain, hook::*};
 
     fn notified(body: &str) -> NotificationTemplate {
         NotificationTemplate::new("something happened", body).expect("build the template")
@@ -599,7 +605,7 @@ mod tests {
             timeout: None,
         };
         let event = WatchEvent::ItemAdded {
-            domain: crate::event::WatchDomain::Message,
+            domain: WatchDomain::Message,
             id: String::from("1"),
         };
         let collection = HookCollection {
@@ -818,7 +824,7 @@ mod tests {
     fn an_alarm_command_reads_the_firing_in_its_environment() {
         use crate::alarm::{AlarmAction, AlarmKind};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let out = dir.path().join("fired");
         let line = format!("printf '%s %s' \"$uid\" \"$trigger\" > '{}'", out.display());
         let hook = ItemHook {
@@ -859,10 +865,10 @@ mod tests {
             if out.exists() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
 
-        let fired = std::fs::read_to_string(&out).expect("the command ran");
+        let fired = fs::read_to_string(&out).expect("the command ran");
         let (uid, at) = fired.split_once(' ').expect("two words");
         assert_eq!("standup", uid);
         assert_eq!(trigger, at.parse::<Timestamp>().unwrap().as_second());
@@ -898,7 +904,7 @@ mod tests {
 
         use crate::birthday::BirthdayKind;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let out = dir.path().join("fired");
         let line = format!(
             "printf '%s|%s|%s|%s|%s|%s|%s' \"$name\" \"$kind\" \"$date\" \"$age\" \"$late\" \"$uid\" \"$addressbook\" > '{}'",
@@ -937,13 +943,13 @@ mod tests {
         commands.submit(String::from("birthday"), job, |err| panic!("{err:#}"));
 
         for _ in 0..50 {
-            if out.exists() && !std::fs::read_to_string(&out).unwrap().is_empty() {
+            if out.exists() && !fs::read_to_string(&out).unwrap().is_empty() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
 
-        let fired = std::fs::read_to_string(&out).expect("the command ran");
+        let fired = fs::read_to_string(&out).expect("the command ran");
         assert_eq!("Jane Doe|birthday|1990-11-27|36|1|jane|default", fired);
     }
 }

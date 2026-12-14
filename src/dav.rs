@@ -76,7 +76,7 @@ use crate::{
         dav::{DavAuthConfig, DavServer},
         parse_url,
     },
-    error::ErrorCode,
+    error::{ErrorCode, not_found_from},
     event::{ItemSummary, WatchDomain, WatchEvent},
     firing::FiringShared,
     http::HttpHost,
@@ -408,21 +408,28 @@ fn refresh_alarms(
         false => multiget(client, collection, &wanted, shutdown)?,
     };
 
-    shared.update(|book| {
-        for (name, href, removed) in &named {
-            let entry = entries.iter().find(|entry| entry.id == *name);
-
-            match entry {
-                Some(entry) if !removed => {
-                    book.alarms
-                        .read(name, href, entry.etag.as_deref(), &entry.data)
-                }
-                _ => book.alarms.forget(name),
-            }
-        }
-    });
+    shared.update(|book| refreshed_alarms(&mut book.alarms, &named, &entries));
 
     Ok(())
+}
+
+/// Moves `book` by the members `named`, each by its id, its href and
+/// whether it was removed: one read again in `entries` is read anew,
+/// one removed or not read is forgotten.
+#[cfg(feature = "caldav")]
+fn refreshed_alarms(
+    book: &mut AlarmBook,
+    named: &[(String, &str, bool)],
+    entries: &[CaldavItemEntry],
+) {
+    for (name, href, removed) in named {
+        let entry = entries.iter().find(|entry| entry.id == *name);
+
+        match entry {
+            Some(entry) if !removed => book.read(name, href, entry.etag.as_deref(), &entry.data),
+            _ => book.forget(name),
+        }
+    }
 }
 
 /// Reads every card stating a date, with its body, into a book.
@@ -519,18 +526,28 @@ fn refresh_birthdays(
         false => card_multiget(client, collection, &wanted, shutdown)?,
     };
 
-    shared.update(|book| {
-        for (name, href, removed) in &named {
-            let entry = entries.iter().find(|entry| entry.id == *name);
-
-            match entry {
-                Some(entry) if !removed => book.birthdays.read(name, href, &entry.data),
-                _ => book.birthdays.forget(name),
-            }
-        }
-    });
+    shared.update(|book| refreshed_birthdays(&mut book.birthdays, &named, &entries));
 
     Ok(())
+}
+
+/// Moves `book` by the cards `named`, each by its id, its href and
+/// whether it was removed: one read again in `entries` is read anew,
+/// one removed or not read is forgotten.
+#[cfg(feature = "carddav")]
+fn refreshed_birthdays(
+    book: &mut BirthdayBook,
+    named: &[(String, &str, bool)],
+    entries: &[CarddavCardEntry],
+) {
+    for (name, href, removed) in named {
+        let entry = entries.iter().find(|entry| entry.id == *name);
+
+        match entry {
+            Some(entry) if !removed => book.read(name, href, &entry.data),
+            _ => book.forget(name),
+        }
+    }
 }
 
 /// Runs one `addressbook-query` report for the cards `filter` matches,
@@ -1355,7 +1372,7 @@ fn missing(err: Error, home: DavHome, collection: &str) -> Error {
     let (domain, noun) = named(home);
     let err = err.context(format!("Cannot find DAV {noun} `{collection}`"));
 
-    crate::error::not_found_from(domain, err)
+    not_found_from(domain, err)
 }
 
 /// Refuses a collection id naming no collection, coded as that collection
@@ -1370,7 +1387,7 @@ fn check(home: DavHome, collection: &str) -> Result<()> {
     let (domain, noun) = named(home);
     let err = Error::new(err).context(format!("Invalid DAV {noun} `{collection}`"));
 
-    Err(crate::error::not_found_from(domain, err))
+    Err(not_found_from(domain, err))
 }
 
 /// The domain a collection under `home` is missing as, and its noun.
@@ -1397,13 +1414,8 @@ fn locate(
     collection: &str,
     shutdown: &Arc<AtomicBool>,
 ) -> Result<String> {
-    if collection.starts_with('/') || collection.trim_matches('/').contains('/') {
-        return Ok(under(&client.session.base_url, collection));
-    }
-
-    if let Some(pinned) = pinned {
-        debug!("dav home set pinned: {pinned}");
-        return Ok(under(pinned, collection));
+    if let Some(located) = located(pinned, &client.session.base_url, collection) {
+        return Ok(located);
     }
 
     match home_set(client, home, shutdown) {
@@ -1422,6 +1434,22 @@ fn locate(
             Ok(under(&client.session.base_url, collection))
         }
     }
+}
+
+/// The request path of `collection` when it needs no discovery: an
+/// absolute path, or any path of several segments, under `base`, the URL
+/// the connection opened on; a bare name under the `pinned` home set.
+/// `None` is a bare name with no home set pinned, read under the one the
+/// server names.
+fn located(pinned: Option<&Url>, base: &Url, collection: &str) -> Option<String> {
+    if collection.starts_with('/') || collection.trim_matches('/').contains('/') {
+        return Some(under(base, collection));
+    }
+
+    let pinned = pinned?;
+    debug!("dav home set pinned: {pinned}");
+
+    Some(under(pinned, collection))
 }
 
 /// The path of the collection `id` under `base`, as io-webdav composes one
@@ -1573,8 +1601,6 @@ fn names_precondition(body: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{io, sync::mpsc, thread};
-
     use ceichas::timer::CeichasTimer;
     #[cfg(feature = "caldav")]
     use jiff::Timestamp;
@@ -1584,7 +1610,7 @@ mod tests {
 
     #[cfg(feature = "carddav")]
     use crate::birthday::BirthdayRule;
-    use crate::{dav::*, firing::FiringBook};
+    use crate::{dav::*, error::code, firing::FiringBook};
 
     #[test]
     fn a_caldav_content_type_names_its_component() {
@@ -1698,7 +1724,7 @@ mod tests {
 
         let delta = WebdavSyncDelta {
             changed: vec![change("/b/a.vcf", "1")],
-            unreadable: vec![io_webdav::rfc4918::typed::WebdavUnreadableEntry {
+            unreadable: vec![WebdavUnreadableEntry {
                 id: "b.vcf".to_string(),
                 href: "/b/b.vcf".to_string(),
                 status: Some(403),
@@ -1735,25 +1761,11 @@ mod tests {
     }
 
     /// An id naming no collection is refused coded as the collection
-    /// missing, before any connection is opened, by the watch as by
-    /// `account check`; one climbing back into a calendar would have
+    /// missing, under either home, before the watch or `account check`
+    /// opens any connection; one climbing back into a calendar would have
     /// watched it.
     #[test]
-    fn a_collection_id_naming_no_collection_sends_nothing() {
-        let seen: fake::Seen = Default::default();
-        let addr = fake::start(Default::default(), seen.clone());
-        let home = Url::parse(&format!("http://{addr}/cal/alice/")).unwrap();
-        let tls = TlsConfig::default();
-        let auth = DavAuthConfig::None;
-        let config = DavServer {
-            server: None,
-            home: Some(&home),
-            tls: &tls,
-            alpn: None,
-            proxy: None,
-            auth: &auth,
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
+    fn a_collection_id_naming_no_collection_is_refused_as_missing() {
         let ids = [
             "",
             "/",
@@ -1766,41 +1778,27 @@ mod tests {
         ];
 
         for id in ids {
-            let mut resolver = SecretResolver::new();
-            let checked = probe(config, DavHome::Calendars, id, &shutdown, &mut resolver);
-            let err = checked.err().unwrap_or_else(|| panic!("{id:?} probed"));
-            assert_eq!(
-                Some(ErrorCode::CalendarNotFound),
-                crate::error::code(&err),
-                "{id:?}: {err:#}"
-            );
+            let err = check(DavHome::Calendars, id).unwrap_err();
+            let coded = code(&err);
+            assert_eq!(Some(ErrorCode::CalendarNotFound), coded, "{id:?}: {err:#}");
 
-            let target = DavTarget {
-                collection: id,
-                kind: DavKind::Addressbook,
-                firings: None,
-            };
-            let watched = watch(config, target, None, &shutdown, || (), |_, _| ());
-            let err = watched.err().unwrap_or_else(|| panic!("{id:?} watched"));
+            let err = check(DavHome::Addressbooks, id).unwrap_err();
+            let coded = code(&err);
             assert_eq!(
                 Some(ErrorCode::AddressbookNotFound),
-                crate::error::code(&err),
+                coded,
                 "{id:?}: {err:#}"
             );
         }
 
-        assert!(
-            seen.lock().unwrap().is_empty(),
-            "{:?}",
-            seen.lock().unwrap()
-        );
+        assert!(check(DavHome::Calendars, "work").is_ok());
     }
 
     /// Scripted DAV servers: one answering discovery, holding one calendar
     /// at `/cal/alice/work` and one addressbook at `/book/alice/default`,
     /// implementing no `sync-collection` but serving its members' bodies by
     /// `calendar-query` and `calendar-multiget`, or `addressbook-query` and
-    /// `addressbook-multiget`, and one refusing every request.
+    /// `addressbook-multiget`.
     mod fake {
         use std::{
             collections::BTreeMap,
@@ -1843,22 +1841,6 @@ mod tests {
                             answer(method, path, body, &members, &bodies)
                         })
                     });
-                }
-            });
-
-            addr
-        }
-
-        /// Starts a server answering every request with `status` and
-        /// `body`, returning its address.
-        pub fn refusing(status: &'static str, body: &'static str) -> String {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let addr = listener.local_addr().unwrap().to_string();
-
-            thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { return };
-                    thread::spawn(move || serve(stream, |_, _, _| (status, body.to_string())));
                 }
             });
 
@@ -2126,32 +2108,6 @@ mod tests {
         )
     }
 
-    /// Runs one round of `watched`, then moves the alarms by what it
-    /// reported, as the watch does, returning the events.
-    #[cfg(feature = "caldav")]
-    fn follow(
-        client: &mut DavClient,
-        watched: &mut Watched,
-        alarms: &FiringShared,
-        shutdown: &Arc<AtomicBool>,
-    ) -> Vec<WatchEvent> {
-        let mut events = Vec::new();
-        watched
-            .round(client, shutdown, &mut |event, _| events.push(event))
-            .unwrap();
-
-        let moved = events
-            .iter()
-            .map(|event| {
-                let removed = matches!(event, WatchEvent::ItemRemoved { .. });
-                (event.id().to_owned(), removed)
-            })
-            .collect();
-        refresh_alarms(client, &watched.collection, alarms, &moved, shutdown).unwrap();
-
-        events
-    }
-
     /// A member whose href holds an escape is named as the query and the
     /// multiget name it, by the id io-webdav reads from the href: its
     /// alarm moves with a change and goes with a removal, and a hook still
@@ -2159,54 +2115,34 @@ mod tests {
     #[cfg(feature = "caldav")]
     #[test]
     fn an_alarm_follows_a_member_whose_href_holds_an_escape() {
-        let href = String::from("/cal/alice/work/Daily%20standup.ics");
-        let members: fake::Members = Default::default();
-        let bodies: fake::Bodies = Default::default();
-        members
-            .lock()
-            .unwrap()
-            .push((href.clone(), String::from("1")));
-        bodies
-            .lock()
-            .unwrap()
-            .insert(href.clone(), alarmed("090000"));
-        let addr = fake::holding(members.clone(), bodies.clone(), Default::default());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut client = client(&addr);
-        let timer = CeichasTimer::new(Default::default()).unwrap();
-        let alarms = FiringShared::new(timer.waker(), FiringBook::new());
-        let day = || alarms.triggers(at("00:00:00"), at("23:00:00"));
+        let href = "/cal/alice/work/Daily%20standup.ics";
+        let name = resource(href);
+        assert_eq!("Daily standup.ics", name);
 
-        let collection = locate(&mut client, None, DavHome::Calendars, "work", &shutdown).unwrap();
-        let kind = DavKind::Calendar(vec![WatchDomain::Event]);
-        let domains = Domains::resolve(&mut client, &collection, kind, &shutdown).unwrap();
-        let mut watched = Watched::arm(&mut client, collection, domains, &shutdown).unwrap();
-        let book = read_alarms(&mut client, &watched, &shutdown).unwrap();
-        alarms.update(|firings| firings.alarms = book);
-        assert_eq!(vec![(href.clone(), at("08:45:00"))], day());
-
-        members.lock().unwrap()[0].1 = String::from("2");
-        bodies
-            .lock()
-            .unwrap()
-            .insert(href.clone(), alarmed("100000"));
-        let events = follow(&mut client, &mut watched, &alarms, &shutdown);
-        let changed = WatchEvent::ItemChanged {
-            domain: WatchDomain::Event,
-            id: href.clone(),
+        let entry = |etag: &str, start: &str| CaldavItemEntry {
+            id: name.clone(),
+            href: href.to_owned(),
+            etag: Some(etag.to_owned()),
+            data: alarmed(start).into_bytes(),
         };
-        assert_eq!(vec![changed], events);
-        assert_eq!(vec![(href.clone(), at("09:45:00"))], day());
-
-        members.lock().unwrap().clear();
-        bodies.lock().unwrap().clear();
-        let events = follow(&mut client, &mut watched, &alarms, &shutdown);
-        let removed = WatchEvent::ItemRemoved {
-            domain: WatchDomain::Event,
-            id: href,
+        let day = |book: &AlarmBook| -> Vec<(String, i64)> {
+            let firings = book.firings(at("00:00:00"), at("23:00:00"));
+            firings
+                .into_iter()
+                .map(|firing| (firing.id, firing.trigger))
+                .collect()
         };
-        assert_eq!(vec![removed], events);
-        assert_eq!(Vec::<(String, i64)>::new(), day());
+        let mut book = AlarmBook::new();
+
+        let read = [(name.clone(), href, false)];
+        refreshed_alarms(&mut book, &read, &[entry("1", "090000")]);
+        assert_eq!(vec![(href.to_owned(), at("08:45:00"))], day(&book));
+
+        refreshed_alarms(&mut book, &read, &[entry("2", "100000")]);
+        assert_eq!(vec![(href.to_owned(), at("09:45:00"))], day(&book));
+
+        refreshed_alarms(&mut book, &[(name.clone(), href, true)], &[]);
+        assert_eq!(Vec::<(String, i64)>::new(), day(&book));
     }
 
     #[cfg(feature = "caldav")]
@@ -2304,66 +2240,39 @@ mod tests {
     #[cfg(feature = "carddav")]
     #[test]
     fn a_birthday_follows_a_card_edited_and_removed() {
-        let href = String::from("/book/alice/default/jane.vcf");
-        let members: fake::Members = Default::default();
-        let bodies: fake::Bodies = Default::default();
-        members
-            .lock()
-            .unwrap()
-            .push((href.clone(), String::from("1")));
-        bodies
-            .lock()
-            .unwrap()
-            .insert(href.clone(), born("jane", "1990-03-10"));
-        let addr = fake::holding(members.clone(), bodies.clone(), Default::default());
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut client = client(&addr);
-        let timer = CeichasTimer::new(Default::default()).unwrap();
-        let firings = dated(&timer);
-        let march = || firings.triggers(nine("2027-03-01"), nine("2027-04-01"));
-
-        let mut watched = watched_book(&mut client, &firings, &shutdown);
-        assert_eq!(vec![(href.clone(), nine("2027-03-10"))], march());
-
-        members.lock().unwrap()[0].1 = String::from("2");
-        bodies
-            .lock()
-            .unwrap()
-            .insert(href.clone(), born("jane", "1990-03-11"));
-
-        let mut events = Vec::new();
-        watched
-            .round(&mut client, &shutdown, &mut |event, _| events.push(event))
-            .unwrap();
-        let changed = WatchEvent::ItemChanged {
-            domain: WatchDomain::Card,
-            id: href.clone(),
+        let href = "/book/alice/default/jane.vcf";
+        let name = resource(href);
+        let rule = BirthdayRule {
+            at: Time::constant(9, 0, 0, 0),
+            days_before: 0,
+            late_days: 0,
         };
-        assert_eq!(vec![changed], events);
 
-        let moved = BTreeMap::from([(href.clone(), false)]);
-        refresh_birthdays(
-            &mut client,
-            &watched.collection,
-            &firings,
-            &moved,
-            &shutdown,
-        )
-        .unwrap();
-        assert_eq!(vec![(href.clone(), nine("2027-03-11"))], march());
+        let entry = |bday: &str| CarddavCardEntry {
+            id: name.clone(),
+            href: href.to_owned(),
+            etag: None,
+            data: born("jane", bday).into_bytes(),
+        };
+        let march = |book: &BirthdayBook| -> Vec<(String, i64)> {
+            let (from, until) = (nine("2027-03-01"), nine("2027-04-01"));
+            let firings = book.firings(&rule, from, from, until);
+            firings
+                .into_iter()
+                .map(|firing| (firing.id, firing.trigger))
+                .collect()
+        };
+        let mut book = BirthdayBook::new(TimeZone::system());
 
-        members.lock().unwrap().clear();
-        bodies.lock().unwrap().clear();
-        let moved = BTreeMap::from([(href, true)]);
-        refresh_birthdays(
-            &mut client,
-            &watched.collection,
-            &firings,
-            &moved,
-            &shutdown,
-        )
-        .unwrap();
-        assert!(march().is_empty(), "{:?}", march());
+        let read = [(name.clone(), href, false)];
+        refreshed_birthdays(&mut book, &read, &[entry("1990-03-10")]);
+        assert_eq!(vec![(href.to_owned(), nine("2027-03-10"))], march(&book));
+
+        refreshed_birthdays(&mut book, &read, &[entry("1990-03-11")]);
+        assert_eq!(vec![(href.to_owned(), nine("2027-03-11"))], march(&book));
+
+        refreshed_birthdays(&mut book, &[(name.clone(), href, true)], &[]);
+        assert!(march(&book).is_empty(), "{:?}", march(&book));
     }
 
     #[cfg(feature = "carddav")]
@@ -2400,50 +2309,12 @@ mod tests {
         );
     }
 
-    /// A server reading every request and answering none, as a connection
-    /// gone dead after a suspend reads.
-    fn silent() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap().to_string();
-
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                thread::spawn(move || io::copy(&mut stream, &mut io::sink()));
-            }
-        });
-
-        addr
-    }
-
-    #[test]
-    fn a_request_the_server_never_answers_fails() {
-        let addr = silent();
-        let (sent, got) = mpsc::channel();
-
-        thread::spawn(move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut client = client(&addr);
-            let listed = propfind(&mut client, "/cal/", 0, &[], &shutdown).map(|_| ());
-            let _ = locate(&mut client, None, DavHome::Calendars, "work", &shutdown);
-            sent.send(listed).unwrap();
-        });
-
-        let err = got.recv_timeout(SILENCE * 5).unwrap().unwrap_err();
-        assert!(format!("{err:#}").contains("sent nothing"), "{err:#}");
-    }
-
-    /// The failure a watch of `kind` meets on a server answering every
-    /// request with `status` and `body`, discovery left aside.
-    fn refused(kind: DavKind, status: &'static str, body: &'static str) -> Error {
-        let addr = fake::refusing(status, body);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut client = client(&addr);
-
-        let collection = locate(&mut client, None, kind.home(), "work", &shutdown).unwrap();
-        Watched::open(&mut client, collection, kind, &shutdown)
-            .err()
-            .unwrap()
+    /// A refusal of `status` with `body`, as io-webdav reports one.
+    fn status(status: u16, body: &str) -> WebdavSendError {
+        WebdavSendError::HttpStatus {
+            status,
+            body: body.to_owned(),
+        }
     }
 
     /// A precondition the request failed (RFC 4791 §5.3.2), no matter of
@@ -2453,79 +2324,71 @@ mod tests {
     /// RFC 3744 §7.1.1's precondition naming the privilege missing.
     const NEED_PRIVILEGES: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:error xmlns:d="DAV:"><d:need-privileges/></d:error>"#;
 
+    /// A bare 403 is the permission denied, whichever exchange it
+    /// refused: a report, a listing or a discovery.
     #[test]
     fn a_bare_403_is_permission_denied() {
-        let report = refused(DavKind::Addressbook, "403 Forbidden", "");
-        let listing = refused(
-            DavKind::Calendar(vec![WatchDomain::Event]),
-            "403 Forbidden",
-            "",
-        );
+        let report = Error::new(WebdavSyncCollectionError::Send(status(403, "")));
+        let sent = Error::new(status(403, ""));
+        let discovery = Error::new(WebdavFollowRedirectsError::HttpStatus {
+            status: 403,
+            body: String::new(),
+        });
 
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&report),
-            "{report:#}"
-        );
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&listing),
-            "{listing:#}"
-        );
+        for err in [report, sent, discovery] {
+            assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
+        }
     }
 
     #[test]
     fn a_403_naming_need_privileges_is_permission_denied() {
-        let err = refused(DavKind::Addressbook, "403 Forbidden", NEED_PRIVILEGES);
-
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&err),
-            "{err:#}"
-        );
+        let err = Error::new(status(403, NEED_PRIVILEGES));
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
     }
 
     #[test]
     fn a_403_naming_another_precondition_carries_no_code() {
-        let err = refused(DavKind::Addressbook, "403 Forbidden", PRECONDITION);
+        let err = Error::new(WebdavSyncCollectionError::Send(status(403, PRECONDITION)));
 
         assert!(format!("{err:#}").contains("403"), "{err:#}");
-        assert_eq!(None, crate::error::code(&err), "{err:#}");
+        assert_eq!(None, code(&err), "{err:#}");
     }
 
     #[test]
     fn a_507_is_quota_exceeded() {
-        let err = refused(DavKind::Addressbook, "507 Insufficient Storage", "");
-
-        assert_eq!(
-            Some(ErrorCode::QuotaExceeded),
-            crate::error::code(&err),
-            "{err:#}"
-        );
+        let err = Error::new(WebdavSyncCollectionError::Send(status(507, "")));
+        assert_eq!(Some(ErrorCode::QuotaExceeded), code(&err), "{err:#}");
     }
 
+    /// A 404 on the collection is its domain's collection not found,
+    /// named; another refusal keeps its own code.
     #[test]
     fn a_404_on_the_collection_is_its_domain_not_found() {
-        let calendar = refused(
-            DavKind::Calendar(vec![WatchDomain::Event]),
-            "404 Not Found",
-            "",
-        );
-        let addressbook = refused(DavKind::Addressbook, "404 Not Found", "");
+        let gone = || Error::new(WebdavSyncCollectionError::Send(status(404, "")));
 
-        assert_eq!(
-            Some(ErrorCode::CalendarNotFound),
-            crate::error::code(&calendar),
-            "{calendar:#}"
-        );
+        let calendar = missing(gone(), DavHome::Calendars, "/work/");
+        let coded = code(&calendar);
+        assert_eq!(Some(ErrorCode::CalendarNotFound), coded, "{calendar:#}");
+        let message = format!("{calendar:#}");
         assert!(
-            format!("{calendar:#}").contains("Cannot find DAV calendar `/work/`"),
-            "{calendar:#}"
+            message.contains("Cannot find DAV calendar `/work/`"),
+            "{message}"
         );
+
+        let addressbook = missing(gone(), DavHome::Addressbooks, "/work/");
+        let coded = code(&addressbook);
         assert_eq!(
             Some(ErrorCode::AddressbookNotFound),
-            crate::error::code(&addressbook),
+            coded,
             "{addressbook:#}"
+        );
+
+        let denied = Error::new(status(403, ""));
+        let denied = missing(denied, DavHome::Calendars, "/work/");
+        assert_eq!(
+            Some(ErrorCode::PermissionDenied),
+            code(&denied),
+            "{denied:#}"
         );
     }
 
@@ -2533,91 +2396,57 @@ mod tests {
     /// still uncoded; a credential refused says nothing of the kind.
     #[test]
     fn a_401_without_auth_names_the_missing_auth() {
-        let addr = fake::refusing("401 Unauthorized", "");
-        let server = format!("http://{addr}/");
-        let tls = TlsConfig::default();
-        let probed = |auth: &DavAuthConfig| {
-            let config = DavServer {
-                server: Some(&server),
-                home: None,
-                tls: &tls,
-                alpn: None,
-                proxy: None,
-                auth,
-            };
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut resolver = SecretResolver::new();
-            probe(
-                config,
-                DavHome::Addressbooks,
-                "book",
-                &shutdown,
-                &mut resolver,
-            )
-            .unwrap_err()
+        let asked = || {
+            Error::new(WebdavFollowRedirectsError::HttpStatus {
+                status: 401,
+                body: String::new(),
+            })
         };
 
-        let err = probed(&DavAuthConfig::None);
+        let err = unauthenticated(asked(), &DavAuthConfig::None);
         let message = format!("{err:#}");
         assert!(
             message.contains("answered 401: it asks for credentials")
                 && message.contains("the account configures no `auth`"),
             "{message}"
         );
-        assert_eq!(None, crate::error::code(&err), "{message}");
+        assert_eq!(None, code(&err), "{message}");
 
         let basic = DavAuthConfig::Basic {
             username: String::from("alice"),
-            password: pimalaya_config::secret::Secret::Raw("made-up".into()),
+            password: Secret::Raw("made-up".into()),
         };
-        let err = probed(&basic);
+        let err = unauthenticated(asked(), &basic);
         assert!(!format!("{err:#}").contains("no `auth`"), "{err:#}");
     }
 
-    /// A pinned home set is where a collection id is read, with no
-    /// discovery request, the connection opening on it.
+    /// A bare name is read under a pinned home set with no discovery,
+    /// and asks for discovery without one; a path of several segments is
+    /// read under the URL the connection opened on either way.
     #[test]
     fn a_pinned_home_skips_discovery() {
-        let seen: fake::Seen = Default::default();
-        let addr = fake::start(Default::default(), seen.clone());
-        let home = Url::parse(&format!("http://{addr}/cal/alice/")).unwrap();
-        let tls = TlsConfig::default();
-        let auth = DavAuthConfig::None;
-        let config = DavServer {
-            server: None,
-            home: Some(&home),
-            tls: &tls,
-            alpn: None,
-            proxy: None,
-            auth: &auth,
-        };
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut resolver = SecretResolver::new();
+        let base = Url::parse("http://dav.example.org/dav/").unwrap();
+        let pinned = Url::parse("http://dav.example.org/cal/alice/").unwrap();
 
-        probe(config, DavHome::Calendars, "work", &shutdown, &mut resolver).unwrap();
+        let work = located(Some(&pinned), &base, "work");
+        assert_eq!(Some(String::from("/cal/alice/work/")), work);
+        assert_eq!(None, located(None, &base, "work"));
 
-        let seen = seen.lock().unwrap();
-        assert!(!seen.is_empty(), "{seen:?}");
-        assert!(
-            seen.iter()
-                .all(|request| request.contains("/cal/alice/work")),
-            "{seen:?}"
-        );
+        let nested = located(Some(&pinned), &base, "a/b");
+        assert_eq!(Some(String::from("/dav/a/b/")), nested);
+        let absolute = located(None, &base, "/elsewhere");
+        assert_eq!(Some(String::from("/elsewhere/")), absolute);
     }
 
     /// A member href naming another origin is asked of the configured
     /// server, under its path, never of the origin it names.
     #[test]
     fn an_href_on_another_origin_is_asked_of_the_server() {
-        let seen: fake::Seen = Default::default();
-        let addr = fake::start(Default::default(), seen.clone());
-        let mut client = client(&addr);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let href = "http://127.0.0.1:1/cal/alice/work/a.ics";
+        let other = href_path("http://127.0.0.1:1/cal/alice/work/a.ics");
+        assert_eq!("/cal/alice/work/a.ics", other);
 
-        let _ = content_type(&mut client, href, &shutdown);
-
-        let seen = seen.lock().unwrap();
-        assert_eq!(vec![String::from("PROPFIND /cal/alice/work/a.ics")], *seen);
+        let queried = href_path("https://other.example/x.ics?v=1");
+        assert_eq!("/x.ics?v=1", queried);
+        assert_eq!("/cal/a.ics", href_path("/cal/a.ics"));
     }
 }

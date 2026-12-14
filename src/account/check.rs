@@ -330,7 +330,7 @@ fn check_dav(
 
 #[cfg(test)]
 mod tests {
-    use anyhow::anyhow;
+    use anyhow::{Error, anyhow};
     use pimalaya_cli::account::{AccountCheck, AccountCheckOutput, BackendCheck};
     use pimalaya_config::toml::AccountError;
 
@@ -362,7 +362,7 @@ imap:     FAIL (NO \u{fffd}[2Jrefused\u{fffd}again)
     /// pimalaya-cli's chain walk alone would leave out, its text kept.
     #[test]
     fn a_row_is_coded_by_carillons_readers() {
-        let err = anyhow::Error::new(AccountError::NoDefault).context("Cannot check");
+        let err = Error::new(AccountError::NoDefault).context("Cannot check");
         let check = row("imap", Err(err));
 
         assert!(!check.ok);

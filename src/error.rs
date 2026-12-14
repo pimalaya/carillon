@@ -35,6 +35,7 @@ use pimalaya_cli::error::{CodedError, code_of, with_code};
 use pimalaya_config::toml::AccountError;
 use schemars::JsonSchema;
 use serde::Serialize;
+use serde_json::{Value, to_value};
 
 use crate::event::WatchDomain;
 
@@ -279,8 +280,8 @@ impl ErrorCode {
 /// The code in its serialised spelling, as a log line names it.
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match serde_json::to_value(self) {
-            Ok(serde_json::Value::String(code)) => f.write_str(&code),
+        match to_value(self) {
+            Ok(Value::String(code)) => f.write_str(&code),
             _ => Err(fmt::Error),
         }
     }
@@ -466,7 +467,7 @@ mod tests {
 
     use io_pimdir::client::{PimdirError, PimdirNotCurrent};
 
-    use super::*;
+    use crate::error::*;
 
     /// Each store code is spelled as io-pimdir 1.0's `PimdirError::code`
     /// spells the failure it names, and is the code that failure reads as.
@@ -507,7 +508,7 @@ mod tests {
         ];
 
         for (err, ours) in store {
-            assert_eq!(serde_json::to_value(ours).unwrap(), err.code());
+            assert_eq!(to_value(ours).unwrap(), err.code());
             assert_eq!(Some(ours), ErrorCode::of_pimdir(&err), "{err}");
         }
     }
@@ -519,7 +520,7 @@ mod tests {
         assert_eq!(31, PIMDIR_CODES.len());
 
         for (pimdir, ours) in PIMDIR_CODES {
-            assert_eq!(serde_json::to_value(ours).unwrap(), *pimdir);
+            assert_eq!(to_value(ours).unwrap(), *pimdir);
         }
 
         let busy = ErrorCode::of_pimdir(&PimdirError::Busy);

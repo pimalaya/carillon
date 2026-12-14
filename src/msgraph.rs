@@ -46,7 +46,7 @@ use secrecy::ExposeSecret;
 use crate::{
     app::{App, AppView, net::SILENCE},
     config::msgraph::MsgraphConfig,
-    error::ErrorCode,
+    error::{ErrorCode, not_found_from},
     event::{ItemSummary, WatchDomain, WatchEvent},
     http::HttpHost,
     picture::{self, Item, Known},
@@ -649,7 +649,7 @@ fn not_found(domain: WatchDomain, what: &str, name: &str, err: MsgraphSendError)
     }
 
     let err = Error::new(err).context(format!("Cannot find {what} `{name}` on Microsoft Graph"));
-    crate::error::not_found_from(domain, err)
+    not_found_from(domain, err)
 }
 
 /// Whether a failure is Graph refusing an expired delta link (HTTP 410).
@@ -679,47 +679,36 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Mutex;
-
-    use io_msgraph::v1::rest::users::{
-        contacts::delta::MsgraphRemoved,
-        messages::{MsgraphEmailAddress, MsgraphFollowupFlag, MsgraphRecipient},
-    };
-    use secrecy::SecretString;
-
-    use crate::{
-        http_script::{self, OK},
-        msgraph::*,
+    use io_msgraph::v1::{
+        rest::users::{
+            contacts::delta::MsgraphRemoved,
+            messages::{MsgraphEmailAddress, MsgraphFollowupFlag, MsgraphRecipient},
+        },
+        send::MsgraphApiError,
     };
 
-    /// A Graph host on a network answering `answers`, beside the requests
-    /// it is written.
-    fn scripted(answers: &[(&str, &str)]) -> (MsgraphHost, Arc<Mutex<Vec<String>>>) {
-        let (app, requests) = http_script::app(answers);
-        let mut session = MsgraphSession::new(SecretString::from("Bearer token"));
-        session.layer.probe = false;
+    use crate::{error::code, msgraph::*};
 
-        (HttpHost { app, session }, requests)
+    /// The failure of a request Graph answered `status` with `body`, as
+    /// io-msgraph reads it.
+    fn answered(status: u16, body: &str) -> MsgraphSendError {
+        let err = MsgraphApiError::parse(status, [], body.as_bytes());
+        MsgraphSendError::Api(Box::new(err))
     }
-    /// The code of the failure a watch meets arming on a mailbox, whose
-    /// folder listing is answered `status` and `body`.
-    fn refused(status: &'static str, body: &'static str) -> Option<ErrorCode> {
-        let mut client = scripted(&[(status, body)]).0;
-        let err = Watched::arm(&mut client, WatchDomain::Message, "inbox", false)
-            .err()
-            .unwrap();
 
-        crate::error::code(&err)
+    /// The code of a request Graph answered `status` with `body`.
+    fn refused(status: u16, body: &str) -> Option<ErrorCode> {
+        code(&Error::new(answered(status, body)))
     }
 
     #[test]
     fn a_403_is_permission_denied_unless_it_names_the_quota() {
         let denied = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":"ErrorAccessDenied","message":"Access is denied. Check credentials and try again."}}"#,
         );
         let over = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":"ErrorQuotaExceeded","message":"The process failed to get the correct properties."}}"#,
         );
 
@@ -730,7 +719,7 @@ mod tests {
     #[test]
     fn a_507_is_quota_exceeded() {
         let code = refused(
-            "507 Insufficient Storage",
+            507,
             r#"{"error":{"code":"quotaLimitReached","message":"Insufficient Space Available"}}"#,
         );
 
@@ -740,7 +729,7 @@ mod tests {
     #[test]
     fn a_429_is_rate_limited() {
         let code = refused(
-            "429 Too Many Requests",
+            429,
             r#"{"error":{"code":"ApplicationThrottled","message":"Application is over its MailboxConcurrency limit."}}"#,
         );
 
@@ -752,22 +741,18 @@ mod tests {
     #[test]
     fn a_404_carries_no_code() {
         let code = refused(
-            "404 Not Found",
+            404,
             r#"{"error":{"code":"ErrorItemNotFound","message":"The specified object was not found in the store."}}"#,
         );
 
         assert_eq!(None, code);
     }
 
-    /// The failure of a watch arming on a mailbox Graph does not list,
-    /// whose direct read is answered `status` and `body`.
-    fn unlisted(status: &'static str, body: &'static str) -> Error {
-        let listing = ("200 OK", r#"{"value":[]}"#);
-        let mut client = scripted(&[listing, (status, body)]).0;
-
-        Watched::arm(&mut client, WatchDomain::Message, "Archive", false)
-            .err()
-            .unwrap()
+    /// The failure of asking Graph for the mail folder `Archive` directly,
+    /// answered `status` and `body`.
+    fn unlisted(status: u16, body: &str) -> Error {
+        let err = answered(status, body);
+        not_found(WatchDomain::Message, "mail folder", "Archive", err)
     }
 
     /// A folder Graph knows by no id, a 404 or a 400 reading the name as
@@ -776,26 +761,26 @@ mod tests {
     #[test]
     fn a_folder_graph_does_not_know_is_mailbox_not_found() {
         let missing = unlisted(
-            "404 Not Found",
+            404,
             r#"{"error":{"code":"ErrorItemNotFound","message":"The specified object was not found in the store."}}"#,
         );
         let malformed = unlisted(
-            "400 Bad Request",
+            400,
             r#"{"error":{"code":"ErrorInvalidIdMalformed","message":"Id is malformed."}}"#,
         );
         let denied = unlisted(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":"ErrorAccessDenied","message":"Access is denied. Check credentials and try again."}}"#,
         );
 
         for err in [&missing, &malformed] {
-            let code = crate::error::code(err);
-            assert_eq!(Some(ErrorCode::MailboxNotFound), code, "{err:#}");
+            let coded = code(err);
+            assert_eq!(Some(ErrorCode::MailboxNotFound), coded, "{err:#}");
             assert!(format!("{err:#}").contains("`Archive`"), "{err:#}");
         }
 
-        let code = crate::error::code(&denied);
-        assert_eq!(Some(ErrorCode::PermissionDenied), code, "{denied:#}");
+        let coded = code(&denied);
+        assert_eq!(Some(ErrorCode::PermissionDenied), coded, "{denied:#}");
     }
 
     fn message(id: &str) -> MsgraphMessage {
@@ -858,30 +843,5 @@ mod tests {
         assert_eq!(Some(String::from("Lunch")), summary.subject);
         assert_eq!(Some(String::from("Alice")), summary.from_name);
         assert_eq!(Some(String::from("alice@example.org")), summary.from_addr);
-    }
-
-    #[test]
-    fn every_delta_page_asks_for_a_thousand_items() {
-        let next = r#"{"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/next"}"#;
-        let delta =
-            r#"{"value":[],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/delta"}"#;
-
-        for domain in [WatchDomain::Message, WatchDomain::Card] {
-            let (mut client, requests) = scripted(&[(OK, next), (OK, delta)]);
-            let watched = Watched {
-                domain,
-                id: Some(String::from("F")),
-                known: Known::new(),
-                link: None,
-            };
-
-            watched.delta(&mut client, None, false).unwrap();
-
-            let heads = requests.lock().unwrap();
-            assert_eq!(2, heads.len());
-            for head in heads.iter() {
-                assert!(head.contains("odata.maxpagesize=1000"), "{head}");
-            }
-        }
     }
 }

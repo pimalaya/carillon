@@ -232,7 +232,10 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use crate::{error::ErrorCode, maildir::*};
+    use crate::{
+        error::{ErrorCode, code},
+        maildir::*,
+    };
 
     /// Builds a Maildir at `path`, with the three subdirectories a
     /// listing needs.
@@ -329,8 +332,8 @@ mod tests {
 
         let err = resolve(&mut host, "Nope").expect_err("unknown mailbox fails");
         assert!(format!("{err:#}").contains("Nope"), "got {err:#}");
-        let code = crate::error::code(&err);
-        assert_eq!(Some(ErrorCode::MailboxNotFound), code, "got {err:#}");
+        let coded = code(&err);
+        assert_eq!(Some(ErrorCode::MailboxNotFound), coded, "got {err:#}");
     }
 
     /// Reading a message moves its file from `new` to `cur` and appends

@@ -104,7 +104,7 @@ mod gpeople;
 mod hook;
 #[cfg(any(feature = "jmap", dav, api))]
 mod http;
-#[cfg(all(test, api))]
+#[cfg(all(test, feature = "gmail"))]
 mod http_script;
 #[cfg(feature = "imap")]
 mod imap;

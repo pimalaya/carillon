@@ -40,6 +40,7 @@ use std::{
 
 #[cfg(network)]
 use anyhow::Result;
+use io_free::app;
 #[cfg(network)]
 use io_free::run::Run;
 #[cfg(network)]
@@ -64,7 +65,7 @@ use crate::app::net::NET_TIMEOUT;
 #[cfg(not(feature = "notify"))]
 use crate::app::unbuilt as notify;
 
-io_free::app! {
+app! {
     #[cfg(network)]
     net: crate::app::net;
     env: io_env_std;
@@ -192,5 +193,43 @@ fn net_view() -> NetView {
         connect_timeout: Some(NET_TIMEOUT),
         write_timeout: Some(NET_TIMEOUT),
         ..NetView::default()
+    }
+}
+
+#[cfg(all(test, network, unix))]
+mod tests {
+    use std::{fs, sync::Arc};
+
+    use pimalaya_config::{
+        net::{ProxyConfig, TlsConfig},
+        secret::SecretResolver,
+    };
+    use tempfile::tempdir;
+    use toml::from_str;
+
+    use crate::app::AppView;
+
+    /// The view of each connection runs the proxy password command again,
+    /// as the connection resolves its credential again.
+    #[test]
+    fn each_connection_resolves_the_proxy_password_again() {
+        let dir = tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let proxy: ProxyConfig = from_str(&format!(
+            "url = \"http://127.0.0.1:1\"\nusername = \"u\"\n\
+             password.command = \"echo run >> '{}'; echo p\"\n",
+            runs.display()
+        ))
+        .unwrap();
+        let tls = TlsConfig::default();
+        let shutdown = Arc::default();
+
+        for _ in 0..2 {
+            let resolver = &mut SecretResolver::new();
+            AppView::new(&tls, Some(&proxy), resolver, &shutdown, None).unwrap();
+        }
+
+        let runs = fs::read_to_string(&runs).unwrap();
+        assert_eq!(2, runs.lines().count(), "{runs}");
     }
 }

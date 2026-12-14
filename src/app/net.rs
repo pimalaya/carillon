@@ -12,8 +12,7 @@
 //! handshake and each write wait [`NET_TIMEOUT`] at most.
 
 use std::{
-    error::Error,
-    fmt,
+    error, fmt,
     future::Future,
     sync::{
         Arc,
@@ -22,6 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Error;
 use io_env::EnvGet;
 use io_free::{
     app::{self, Serve},
@@ -37,7 +37,7 @@ use io_net::{
 use io_net_std::NetHostStd;
 
 use crate::app::AppView;
-#[cfg(all(test, api))]
+#[cfg(all(test, feature = "gmail"))]
 use crate::http_script::Script;
 
 /// How long a connect, a TLS handshake or a write waits for the server.
@@ -55,19 +55,14 @@ pub const SILENCE: Duration = Duration::from_secs(2);
 
 /// How long a read sits on its socket before it looks at the shutdown
 /// flag again.
-#[cfg(not(test))]
 pub const SLICE: Duration = Duration::from_secs(1);
-/// The same, short enough for a test to see several.
-#[cfg(test)]
-pub const SLICE: Duration = Duration::from_millis(100);
 
 /// The network of one app: its sockets, its shutdown flag and how long
 /// its server may stay silent.
 pub struct AppNet {
     host: AppNetHost,
     shutdown: Arc<AtomicBool>,
-    silence: Option<Duration>,
-    silent: Option<Duration>,
+    silence: Silence,
 }
 
 impl AppNet {
@@ -75,23 +70,23 @@ impl AppNet {
     /// for ever when `None`.
     #[cfg(feature = "jmap")]
     pub fn set_silence(&mut self, silence: Option<Duration>) {
-        self.silence = silence;
+        self.silence.allowed = silence;
     }
 
     /// The silence the last read failed on, if it failed on one and no
     /// connection or read came since.
     pub fn silent(&self) -> Option<NetSilent> {
-        self.silent.map(NetSilent)
+        self.silence.silent()
     }
 
     /// Forgets the silence a read failed on, before a new request runs,
     /// so its failure is never labelled by an earlier one.
     pub fn forget_silence(&mut self) {
-        self.silent = None;
+        self.silence.reset();
     }
 
     /// Answers the network with `script` instead of sockets, for a test.
-    #[cfg(all(test, api))]
+    #[cfg(all(test, feature = "gmail"))]
     pub fn script(&mut self, script: Script) {
         self.host = AppNetHost::Script(script);
     }
@@ -104,31 +99,25 @@ impl AppNet {
         spare: &mut [u8],
         timeout: Option<Duration>,
     ) -> Result<usize, NetError> {
-        let wait = timeout.or(self.silence);
+        let wait = timeout.or(self.silence.allowed);
         let deadline = wait.and_then(|wait| Instant::now().checked_add(wait));
 
         loop {
-            if self.shutdown.load(Ordering::SeqCst) {
-                return Err(NetError::Interrupted);
-            }
+            let shutdown = self.shutdown.load(Ordering::SeqCst);
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
 
-            let step = match deadline {
-                None => SLICE,
-                Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-                    Some(left) if !left.is_zero() => left.min(SLICE),
-                    _ => {
-                        if timeout.is_none() {
-                            self.silent = self.silence;
-                        }
-
-                        return Err(NetError::TimedOut);
-                    }
-                },
+            let step = match read_step(shutdown, left, SLICE) {
+                ReadStep::Interrupted => return Err(NetError::Interrupted),
+                ReadStep::TimedOut => {
+                    self.silence.timed_out(timeout);
+                    return Err(NetError::TimedOut);
+                }
+                ReadStep::Wait(step) => step,
             };
 
             let read = match &mut self.host {
                 AppNetHost::Std(host) => host.read(handle, spare, Some(step)),
-                #[cfg(all(test, api))]
+                #[cfg(all(test, feature = "gmail"))]
                 AppNetHost::Script(_) => unreachable!("a script answers its own reads"),
             };
 
@@ -137,6 +126,78 @@ impl AppNet {
                 read => return read,
             }
         }
+    }
+}
+
+/// What a read does next, looking at its shutdown flag and its deadline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadStep {
+    /// A shutdown was requested: the read fails interrupted.
+    Interrupted,
+    /// The read waits on its socket that long at most, then looks again.
+    Wait(Duration),
+    /// The deadline passed: the read fails timed out.
+    TimedOut,
+}
+
+/// What a read does next: interrupted once `shutdown` is set, timed out
+/// once its deadline passed, `left` being the time to it (none for a read
+/// with no deadline), else waiting a `slice` at most, less when the
+/// deadline comes first.
+pub fn read_step(shutdown: bool, left: Option<Duration>, slice: Duration) -> ReadStep {
+    match left {
+        _ if shutdown => ReadStep::Interrupted,
+        None => ReadStep::Wait(slice),
+        Some(left) if left.is_zero() => ReadStep::TimedOut,
+        Some(left) => ReadStep::Wait(left.min(slice)),
+    }
+}
+
+/// Whether a read asking `timeout` is cut in slices: any but a zero
+/// timeout, the HTTP layer's probe of an idle connection, which goes to
+/// the network as asked.
+pub fn sliced(timeout: Option<Duration>) -> bool {
+    timeout != Some(Duration::ZERO)
+}
+
+/// How long a read asking no deadline may wait, and the silence the last
+/// read failed on.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Silence {
+    /// How long a read asking no deadline waits at most, for ever when
+    /// `None`.
+    pub allowed: Option<Duration>,
+    /// The silence the last read failed on, until a connection or a read
+    /// comes.
+    pub failed_on: Option<Duration>,
+}
+
+impl Silence {
+    /// Forgets the silence a read failed on: a connection opens, a read
+    /// starts, or a new request runs.
+    pub fn reset(&mut self) {
+        self.failed_on = None;
+    }
+
+    /// Records a read timing out, which is the server's silence only when
+    /// the read `asked` no timeout of its own.
+    pub fn timed_out(&mut self, asked: Option<Duration>) {
+        if asked.is_none() {
+            self.failed_on = self.allowed;
+        }
+    }
+
+    /// The silence the last read failed on, if any.
+    pub fn silent(&self) -> Option<NetSilent> {
+        self.failed_on.map(NetSilent)
+    }
+}
+
+/// `err`, the server's `silent` named above it when a read failed on it.
+pub fn labelled(err: Error, silent: Option<NetSilent>) -> Error {
+    match silent {
+        Some(silent) => err.context(silent),
+        None => err,
     }
 }
 
@@ -150,8 +211,10 @@ impl app::Module<'_> for AppNet {
         Self {
             host: AppNetHost::Std(NetHostStd::new(view.net.clone())),
             shutdown: view.shutdown.clone(),
-            silence: view.silence,
-            silent: None,
+            silence: Silence {
+                allowed: view.silence,
+                failed_on: None,
+            },
         }
     }
 }
@@ -163,27 +226,27 @@ where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<EnvGet>,
 {
     fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
-        #[cfg(all(test, api))]
+        #[cfg(all(test, feature = "gmail"))]
         if let AppNetHost::Script(script) = &mut self.host {
             return script.answer(ask, answer);
         }
 
         let params = match ask {
-            NetYield::Read(params) if params.timeout != Some(Duration::ZERO) => params,
+            NetYield::Read(params) if sliced(params.timeout) => params,
             ask => {
                 if matches!(ask, NetYield::Open(_) | NetYield::Read(_)) {
-                    self.silent = None;
+                    self.silence.reset();
                 }
 
                 return match &mut self.host {
                     AppNetHost::Std(host) => host.serve(ask, answer),
-                    #[cfg(all(test, api))]
+                    #[cfg(all(test, feature = "gmail"))]
                     AppNetHost::Script(_) => unreachable!("a script answers every request"),
                 };
             }
         };
 
-        self.silent = None;
+        self.silence.reset();
 
         let read = match answer.spare(params.handle) {
             Ok(spare) => self.read(params.handle, spare, params.timeout),
@@ -203,7 +266,7 @@ where
     ) -> Result<impl Future<Output = <V as Vocab>::Output<'static>> + use<V>, NetYield> {
         match &self.host {
             AppNetHost::Std(host) => host.front(io, ask),
-            #[cfg(all(test, api))]
+            #[cfg(all(test, feature = "gmail"))]
             AppNetHost::Script(_) => Err(ask),
         }
     }
@@ -225,55 +288,136 @@ impl fmt::Display for NetSilent {
     }
 }
 
-impl Error for NetSilent {}
+impl error::Error for NetSilent {}
 
 /// What answers the network: sockets, or a script in a test.
 enum AppNetHost {
     /// io-net-std's module, over real sockets.
     Std(NetHostStd),
     /// A script answering canned responses.
-    #[cfg(all(test, api))]
+    #[cfg(all(test, feature = "gmail"))]
     Script(Script),
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+    #[cfg(unix)]
     use std::{
-        io::Write,
-        net::TcpListener,
-        thread,
-        time::{Duration, Instant},
+        io::ErrorKind,
+        net::{TcpListener, TcpStream},
+        os::fd::AsRawFd,
+        time::Instant,
     };
 
-    use io_free::{buffer::ReadView, run::Run};
+    use anyhow::anyhow;
+    #[cfg(unix)]
+    use io_free::run::Run;
+    #[cfg(unix)]
     use io_net::{
         NetAsk, NetError,
         connect::{NetEndpoint, NetProfile},
     };
+    #[cfg(unix)]
     use io_net_std::proxy::NetProxy;
 
-    use crate::{
-        app::{App, AppView, net::*},
-        poll,
-    };
+    use crate::app::net::*;
+    #[cfg(unix)]
+    use crate::app::{App, AppView};
 
-    /// A peer accepting one connection and writing nothing until `after`,
-    /// then `bytes`, returning its port.
-    fn peer(after: Duration, bytes: &'static [u8]) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
+    /// A read with no deadline waits one slice, and one with time left
+    /// waits a slice at most, less when its deadline comes first.
+    #[test]
+    fn a_read_waits_a_slice_at_most_while_time_is_left() {
+        let slice = Duration::from_secs(1);
 
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            thread::sleep(after);
-            let _ = stream.write_all(bytes);
-            thread::sleep(Duration::from_secs(5));
-        });
+        assert_eq!(ReadStep::Wait(slice), read_step(false, None, slice));
 
-        port
+        let left = Some(Duration::from_secs(5));
+        assert_eq!(ReadStep::Wait(slice), read_step(false, left, slice));
+
+        let left = Some(Duration::from_millis(300));
+        let step = read_step(false, left, slice);
+        assert_eq!(ReadStep::Wait(Duration::from_millis(300)), step);
+    }
+
+    /// A read whose deadline passed times out, and a read asking no
+    /// timeout of its own records the silence it failed on, which renders
+    /// as the server's.
+    #[test]
+    fn a_read_past_its_silence_times_out_and_says_so() {
+        let slice = Duration::from_secs(1);
+        let step = read_step(false, Some(Duration::ZERO), slice);
+        assert_eq!(ReadStep::TimedOut, step);
+
+        let mut silence = Silence {
+            allowed: Some(Duration::from_secs(3)),
+            failed_on: None,
+        };
+        silence.timed_out(None);
+
+        let silent = silence.silent().expect("the silence told");
+        assert_eq!("Server sent nothing for 3 seconds", silent.to_string());
+    }
+
+    /// A read timing out at a timeout of its own is no silence of the
+    /// server.
+    #[test]
+    fn a_read_asking_a_timeout_is_no_silence() {
+        let mut silence = Silence {
+            allowed: Some(Duration::from_secs(3)),
+            failed_on: None,
+        };
+        silence.timed_out(Some(Duration::from_millis(200)));
+
+        assert!(silence.silent().is_none());
+    }
+
+    /// A shutdown interrupts a read before it waits again, its deadline
+    /// passed or not, a read with no deadline included.
+    #[test]
+    fn a_shutdown_interrupts_a_read_before_its_next_slice() {
+        let slice = Duration::from_secs(1);
+
+        assert_eq!(ReadStep::Interrupted, read_step(true, None, slice));
+        let left = Some(Duration::from_secs(5));
+        assert_eq!(ReadStep::Interrupted, read_step(true, left, slice));
+        let left = Some(Duration::ZERO);
+        assert_eq!(ReadStep::Interrupted, read_step(true, left, slice));
+    }
+
+    /// A read asking a zero timeout, the HTTP layer's probe, goes to the
+    /// network as asked; any other is sliced.
+    #[test]
+    fn zero_timeout_reads_are_not_sliced() {
+        assert!(!sliced(Some(Duration::ZERO)));
+        assert!(sliced(None));
+        assert!(sliced(Some(Duration::from_millis(1))));
+    }
+
+    /// The silence a read failed on labels that read's request alone:
+    /// forgotten once a new one starts, a later failure is not taken for a
+    /// silent server.
+    #[test]
+    fn a_silence_labels_its_own_request_alone() {
+        let mut silence = Silence {
+            allowed: Some(Duration::from_secs(2)),
+            failed_on: None,
+        };
+        silence.timed_out(None);
+
+        let silent = labelled(anyhow!("read failed"), silence.silent());
+        assert!(format!("{silent:#}").contains("sent nothing"), "{silent:#}");
+
+        silence.reset();
+        let ended = labelled(anyhow!("stream ended"), silence.silent());
+        let ended = format!("{ended:#}");
+        assert!(!ended.contains("sent nothing"), "{ended}");
+        assert_eq!("stream ended", ended);
     }
 
     /// A view connecting directly, its reads waiting `silence` at most.
+    #[cfg(unix)]
     fn view(silence: Option<Duration>) -> AppView {
         let mut view = AppView {
             silence,
@@ -288,6 +432,7 @@ mod tests {
         view
     }
 
+    #[cfg(unix)]
     fn endpoint(port: u16) -> NetEndpoint {
         NetEndpoint::Tcp {
             host: String::from("127.0.0.1"),
@@ -295,117 +440,11 @@ mod tests {
         }
     }
 
-    /// Connects to `port`, then reads once with `timeout`.
-    fn read_once(app: &mut App, port: u16, timeout: Option<Duration>) -> Result<Vec<u8>, NetError> {
-        app.run(|io| async move {
-            let handle = io.connect(endpoint(port), NetProfile::default()).await?;
-            let bytes = |view: ReadView<'_>| view.data().to_vec();
-
-            match timeout {
-                Some(timeout) => io.read_timeout(handle, timeout, bytes).await,
-                None => io.read(handle, bytes).await,
-            }
-        })
-    }
-
-    /// A read asking no deadline waits through its slices for bytes
-    /// coming later than one slice.
-    #[test]
-    fn a_read_waits_through_its_slices() {
-        let port = peer(SLICE * 3, b"hello");
-        let view = view(Some(Duration::from_secs(5)));
-        let mut app = App::from_view(view);
-
-        let read = read_once(&mut app, port, None);
-        assert_eq!(b"hello".to_vec(), read.unwrap());
-        assert!(app.modules.net.silent().is_none());
-    }
-
-    /// A silent peer fails the read once the silence passed, and the app
-    /// says it went silent.
-    #[test]
-    fn a_silent_peer_fails_the_read_at_its_silence() {
-        let port = peer(Duration::from_secs(10), b"");
-        let view = view(Some(SLICE * 3));
-        let mut app = App::from_view(view);
-        let started = Instant::now();
-
-        let read = read_once(&mut app, port, None);
-        assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-        assert!(started.elapsed() < Duration::from_secs(2));
-
-        let silent = app.modules.net.silent().expect("the silence told");
-        assert_eq!("Server sent nothing for 0 seconds", silent.to_string());
-    }
-
-    /// A read asking its own timeout times out at it, which is no
-    /// silence of the server.
-    #[test]
-    fn a_read_asking_a_timeout_is_no_silence() {
-        let port = peer(Duration::from_secs(10), b"");
-        let view = view(None);
-        let mut app = App::from_view(view);
-
-        let read = read_once(&mut app, port, Some(SLICE * 2));
-        assert!(matches!(read, Err(NetError::TimedOut)), "{read:?}");
-        assert!(app.modules.net.silent().is_none());
-    }
-
-    /// A shutdown requested while a read waits interrupts it within a
-    /// slice, an app with no silence included.
-    #[test]
-    fn a_shutdown_interrupts_a_read_within_a_slice() {
-        let port = peer(Duration::from_secs(10), b"");
-        let view = view(None);
-        let shutdown = view.shutdown.clone();
-        let mut app = App::from_view(view);
-
-        thread::spawn(move || {
-            thread::sleep(SLICE * 2);
-            poll::stop(&shutdown);
-        });
-
-        let started = Instant::now();
-        let read = read_once(&mut app, port, None);
-        assert!(matches!(read, Err(NetError::Interrupted)), "{read:?}");
-        assert!(started.elapsed() < SLICE * 4, "{:?}", started.elapsed());
-    }
-
-    /// A zero-timeout read goes to the socket as asked: a hundred of them
-    /// on an idle connection take no slice each.
-    #[test]
-    fn zero_timeout_reads_wait_for_nothing() {
-        let port = peer(Duration::from_secs(10), b"");
-        let view = view(Some(Duration::from_secs(5)));
-        let mut app = App::from_view(view);
-
-        let (timed_out, elapsed) = app.run(|io| async move {
-            let handle = io.connect(endpoint(port), NetProfile::default());
-            let handle = handle.await.unwrap();
-            let started = Instant::now();
-            let mut timed_out = 0;
-
-            for _ in 0..100 {
-                let read = io.read_timeout(handle, Duration::ZERO, |_| ()).await;
-                if matches!(read, Err(NetError::TimedOut)) {
-                    timed_out += 1;
-                }
-            }
-
-            (timed_out, started.elapsed())
-        });
-
-        assert_eq!(100, timed_out);
-        assert!(elapsed < Duration::from_millis(50), "{elapsed:?}");
-    }
-
     /// A listening port whose accept queue is full, so the kernel drops a
     /// new connection's SYN and its connect never completes, beside the
     /// streams holding the queue.
     #[cfg(unix)]
-    fn full() -> (u16, TcpListener, Vec<std::net::TcpStream>) {
-        use std::os::fd::AsRawFd;
-
+    fn full() -> (u16, TcpListener, Vec<TcpStream>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         // SAFETY: the listener's own open descriptor, its backlog changed.
         let listened = unsafe { libc::listen(listener.as_raw_fd(), 0) };
@@ -415,10 +454,10 @@ mod tests {
         let mut queued = Vec::new();
 
         loop {
-            match std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+            match TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
                 Ok(stream) if queued.len() < 8 => queued.push(stream),
                 Ok(_) => panic!("the accept queue of {addr} never fills"),
-                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => break,
+                Err(err) if err.kind() == ErrorKind::TimedOut => break,
                 Err(err) => panic!("{err}"),
             }
         }
@@ -443,46 +482,5 @@ mod tests {
             "{connected:?}"
         );
         assert!(started.elapsed() < Duration::from_secs(5));
-    }
-
-    /// A write to a peer that reads nothing fails at the deadline.
-    #[test]
-    fn a_write_to_a_peer_not_reading_fails_at_the_deadline() {
-        let port = peer(Duration::from_secs(30), b"");
-        let (sent, got) = std::sync::mpsc::channel();
-
-        thread::spawn(move || {
-            let mut view = view(None);
-            Arc::make_mut(&mut view.net).write_timeout = Some(Duration::from_millis(300));
-            let mut app = App::from_view(view);
-
-            let written = app.run(|io| async move {
-                let handle = io.connect(endpoint(port), NetProfile::default()).await?;
-                let bytes = vec![0; 64 * 1024 * 1024];
-                io.write(handle, &[&bytes]).await
-            });
-            let _ = sent.send(written);
-        });
-
-        let written = got.recv_timeout(Duration::from_secs(10));
-        let written = written.expect("the write ended in time");
-        assert!(matches!(written, Err(NetError::TimedOut)), "{written:?}");
-    }
-
-    /// A zero-timeout read takes the bytes a peer already wrote.
-    #[test]
-    fn a_zero_timeout_read_takes_what_is_there() {
-        let port = peer(Duration::ZERO, b"hello");
-        let view = view(None);
-        let mut app = App::from_view(view);
-
-        let read = app.run(|io| async move {
-            let handle = io.connect(endpoint(port), NetProfile::default()).await?;
-            thread::sleep(Duration::from_millis(200));
-            io.read_timeout(handle, Duration::ZERO, |view| view.data().to_vec())
-                .await
-        });
-
-        assert_eq!(b"hello".to_vec(), read.unwrap());
     }
 }

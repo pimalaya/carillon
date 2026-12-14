@@ -505,6 +505,11 @@ impl WatchEvents {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(alarm, birthday))]
+    use anyhow::anyhow;
+    #[cfg(birthday)]
+    use serde_json::to_value;
+
     use crate::{
         event::{WatchDomain, WatchEvent},
         stream::*,
@@ -547,7 +552,7 @@ mod tests {
         let fired = HookFired {
             failures: vec![HookFailure {
                 reaction: HookReaction::Notify,
-                error: anyhow::anyhow!("No notification daemon"),
+                error: anyhow!("No notification daemon"),
             }],
             command: None,
         };
@@ -602,7 +607,7 @@ mod tests {
         let fired = HookFired {
             failures: vec![HookFailure {
                 reaction: HookReaction::Notify,
-                error: anyhow::anyhow!("No notification daemon"),
+                error: anyhow!("No notification daemon"),
             }],
             command: None,
         };
@@ -624,7 +629,7 @@ mod tests {
                 "late": 1,
                 "fired": "2026-11-27T08:00:00Z",
             }),
-            serde_json::to_value(&event).unwrap()
+            to_value(&event).unwrap()
         );
         assert_eq!(
             "[perso] addressbook `default`: birthday of Jane\u{fffd} Doe on 1990-11-27 at 2026-11-27T08:00:00Z, 1 day late\n",

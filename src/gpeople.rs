@@ -24,7 +24,9 @@ use io_free::run::Run;
 use io_gpeople::v1::{
     client::{GpeopleRun, GpeopleSession},
     rest::{
-        contact_groups::{GpeopleGroupField, list::GpeopleContactGroupListParams},
+        contact_groups::{
+            GpeopleContactGroup, GpeopleGroupField, list::GpeopleContactGroupListParams,
+        },
         people::{
             GpeoplePerson, GpeoplePersonField, connections::list::GpeopleConnectionListParams,
         },
@@ -335,10 +337,6 @@ fn resolve_group(client: &mut GpeopleHost, name: &str) -> Result<Option<String>>
         return Ok(None);
     }
 
-    let resource_name = match name.strip_prefix(GROUP_PREFIX) {
-        Some(_) => name.to_string(),
-        None => format!("{GROUP_PREFIX}{name}"),
-    };
     let mut page_token: Option<String> = None;
 
     loop {
@@ -351,30 +349,44 @@ fn resolve_group(client: &mut GpeopleHost, name: &str) -> Result<Option<String>>
             .gpeople_contact_group_list(&mut client.session, &[GpeopleGroupField::Name], &params)
             .context("cannot list google contact groups")?;
 
-        let found = page.contact_groups.into_iter().find(|group| {
-            let named = |candidate: &Option<String>| {
-                candidate
-                    .as_deref()
-                    .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
-            };
-
-            group.resource_name == resource_name
-                || named(&group.name)
-                || named(&group.formatted_name)
-        });
-
-        if let Some(group) = found {
-            return Ok(Some(group.resource_name));
+        if let Some(group) = find_group(page.contact_groups, name) {
+            return Ok(Some(group));
         }
 
         match page.next_page_token {
             Some(next) => page_token = Some(next),
-            None => {
-                let message = format!("Contact group `{name}` not found on Google People");
-                return Err(error::not_found(WatchDomain::Card, message));
-            }
+            None => return Err(missing_group(name)),
         }
     }
+}
+
+/// The resource name of the group of `groups` named `name`,
+/// case-insensitively, or whose resource name it is, with or without the
+/// `contactGroups/` prefix.
+fn find_group(groups: Vec<GpeopleContactGroup>, name: &str) -> Option<String> {
+    let resource_name = match name.strip_prefix(GROUP_PREFIX) {
+        Some(_) => name.to_string(),
+        None => format!("{GROUP_PREFIX}{name}"),
+    };
+
+    let found = groups.into_iter().find(|group| {
+        let named = |candidate: &Option<String>| {
+            candidate
+                .as_deref()
+                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(name))
+        };
+
+        group.resource_name == resource_name || named(&group.name) || named(&group.formatted_name)
+    });
+
+    found.map(|group| group.resource_name)
+}
+
+/// The contact group `name` no page of the account lists, the addressbook
+/// not found.
+fn missing_group(name: &str) -> Error {
+    let message = format!("Contact group `{name}` not found on Google People");
+    error::not_found(WatchDomain::Card, message)
 }
 
 /// Whether a failure is the People API refusing an expired sync token
@@ -405,41 +417,29 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
+    use anyhow::Error;
     use io_gpeople::v1::rest::people::{
         GpeopleContactGroupMembership, GpeopleMembership, GpeoplePersonMetadata,
     };
-    use secrecy::SecretString;
+    use io_gpeople::v1::send::GpeopleApiError;
 
-    use crate::{gpeople::*, http_script};
+    use crate::{error::code, gpeople::*};
 
-    /// A People host on a network answering `answers`.
-    fn scripted(answers: &[(&str, &str)]) -> GpeopleHost {
-        let (app, _) = http_script::app(answers);
-        let mut session = GpeopleSession::new(SecretString::from("Bearer token"));
-        session.layer.probe = false;
-
-        HttpHost { app, session }
-    }
-
-    /// The failure a watch meets arming on every contact, whose listing
-    /// is answered `status` and `body`.
-    fn refused(status: &'static str, body: &'static str) -> anyhow::Error {
-        let mut client = scripted(&[(status, body)]);
-        Watched::arm(&mut client, EVERY_CONTACT).err().unwrap()
+    /// The failure of a request the People API answered `status` with
+    /// `body`, as io-gpeople reads it.
+    fn refused(status: u16, body: &str) -> Error {
+        let err = GpeopleApiError::parse(status, body.as_bytes());
+        Error::new(GpeopleSendError::Api(Box::new(err)))
     }
 
     #[test]
     fn a_403_refusing_the_contacts_is_permission_denied() {
         let err = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"ACCESS_TOKEN_SCOPE_INSUFFICIENT","domain":"googleapis.com"}]}}"#,
         );
 
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&err),
-            "{err:#}"
-        );
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
     }
 
     /// The People API names a rate limit in `error.details[]` rather than
@@ -447,24 +447,20 @@ mod tests {
     #[test]
     fn a_429_or_a_403_naming_a_rate_limit_is_rate_limited() {
         let throttled = refused(
-            "429 Too Many Requests",
+            429,
             r#"{"error":{"code":429,"message":"Quota exceeded for quota metric 'Read requests' and limit 'Read requests per minute per user' of service 'people.googleapis.com'.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"googleapis.com"}]}}"#,
         );
         let limited = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":403,"message":"Request refused.","status":"PERMISSION_DENIED","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"RATE_LIMIT_EXCEEDED","domain":"googleapis.com"}]}}"#,
         );
 
         assert_eq!(
             Some(ErrorCode::RateLimited),
-            crate::error::code(&throttled),
+            code(&throttled),
             "{throttled:#}"
         );
-        assert_eq!(
-            Some(ErrorCode::RateLimited),
-            crate::error::code(&limited),
-            "{limited:#}"
-        );
+        assert_eq!(Some(ErrorCode::RateLimited), code(&limited), "{limited:#}");
     }
 
     fn person(id: &str, etag: &str, groups: &[&str]) -> GpeoplePerson {
@@ -548,15 +544,26 @@ mod tests {
     }
 
     /// A contact group the account lists under no name nor resource name
-    /// is the addressbook not found.
+    /// is the addressbook not found; one listed is found by its name,
+    /// whatever its case, or by its resource name, with or without its
+    /// prefix.
     #[test]
     fn a_group_the_account_lacks_is_addressbook_not_found() {
-        let listing =
-            r#"{"contactGroups":[{"resourceName":"contactGroups/friends","name":"Friends"}]}"#;
-        let mut client = scripted(&[("200 OK", listing)]);
-        let err = resolve_group(&mut client, "work").unwrap_err();
+        let listed = || {
+            vec![GpeopleContactGroup {
+                resource_name: String::from("contactGroups/friends"),
+                name: Some(String::from("Friends")),
+                ..Default::default()
+            }]
+        };
 
-        let code = crate::error::code(&err);
-        assert_eq!(Some(ErrorCode::AddressbookNotFound), code, "{err:#}");
+        assert_eq!(None, find_group(listed(), "work"));
+        let err = missing_group("work");
+        assert_eq!(Some(ErrorCode::AddressbookNotFound), code(&err), "{err:#}");
+
+        let friends = Some(String::from("contactGroups/friends"));
+        assert_eq!(friends, find_group(listed(), "FRIENDS"));
+        assert_eq!(friends, find_group(listed(), "friends"));
+        assert_eq!(friends, find_group(listed(), "contactGroups/friends"));
     }
 }

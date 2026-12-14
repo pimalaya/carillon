@@ -23,6 +23,8 @@ use std::{
 };
 
 use anyhow::{Error, Result, anyhow};
+#[cfg(unix)]
+use libc::{SIGKILL, SIGTERM, kill, pid_t};
 use log::{debug, warn};
 use pimalaya_config::command::Timeout;
 
@@ -343,16 +345,16 @@ fn group(_command: &mut Command) {}
 /// it names no other process.
 #[cfg(unix)]
 fn signal(child: &mut Child, signal: Signal) {
-    let Ok(group) = libc::pid_t::try_from(child.id()) else {
+    let Ok(group) = pid_t::try_from(child.id()) else {
         return;
     };
     let number = match signal {
-        Signal::Term => libc::SIGTERM,
-        Signal::Kill => libc::SIGKILL,
+        Signal::Term => SIGTERM,
+        Signal::Kill => SIGKILL,
     };
 
     // SAFETY: kill(2) takes no pointer; the group is our unreaped child's.
-    if unsafe { libc::kill(-group, number) } != 0 {
+    if unsafe { kill(-group, number) } != 0 {
         let err = io::Error::last_os_error();
         debug!("cannot send {signal:?} to hook command: {err}");
     }
@@ -368,9 +370,10 @@ fn signal(child: &mut Child, signal: Signal) {
 
 #[cfg(all(test, unix))]
 mod tests {
-    use std::{fs, sync::mpsc};
+    use std::{fs, path::Path, sync::mpsc};
 
     use pimalaya_config::command::CommandConfig;
+    use tempfile::tempdir;
 
     use crate::hook::command::*;
 
@@ -383,7 +386,7 @@ mod tests {
     }
 
     /// A job appending `n` to `log`, then sleeping a moment.
-    fn logging(log: &std::path::Path, n: usize) -> HookJob {
+    fn logging(log: &Path, n: usize) -> HookJob {
         let line = format!("echo $n >> '{}'; sleep 0.2", log.display());
         HookJob {
             command: CommandConfig::Shell(line),
@@ -417,7 +420,7 @@ mod tests {
 
     #[test]
     fn every_firing_while_a_command_runs_runs_after_it_in_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let log = dir.path().join("log");
         let commands = HookCommands::start().unwrap();
 
@@ -431,7 +434,7 @@ mod tests {
 
     #[test]
     fn a_full_queue_drops_the_firings_past_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let log = dir.path().join("log");
         let commands = HookCommands::start().unwrap();
 
@@ -453,7 +456,7 @@ mod tests {
 
     #[test]
     fn a_command_reads_no_stdin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let out = dir.path().join("out");
         let commands = HookCommands::start().unwrap();
         let line = format!("cat; echo done > '{}'", out.display());
@@ -465,7 +468,7 @@ mod tests {
 
     #[test]
     fn a_shutdown_terminates_what_runs_within_its_grace() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let out = dir.path().join("out");
         let commands = HookCommands::start().unwrap();
         let line = format!(

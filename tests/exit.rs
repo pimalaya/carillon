@@ -5,12 +5,16 @@
 //! `usage-invalid` under `--json`, and an `account check` that printed its
 //! report with a failed backend exits 3.
 
+#[cfg(any(feature = "maildir", feature = "pimdir"))]
+use std::fs;
 use std::{
     path::Path,
     process::{Command, Output, Stdio},
 };
 
-use serde_json::Value;
+#[cfg(feature = "pimdir")]
+use io_pimdir::{client::PimdirStore, sql::FORMAT_VERSION};
+use serde_json::{Value, from_str};
 use tempfile::TempDir;
 
 /// Runs the binary with `args` in `home`, its stdin closed.
@@ -37,7 +41,7 @@ fn a_refused_command_line_under_json_prints_the_usage_failure_object() {
     let stdout = text(&output.stdout);
 
     assert_eq!(output.status.code(), Some(2), "{stdout}");
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let error = json["error"].as_str().unwrap();
     assert_eq!(json["code"], "usage-invalid", "{json}");
     assert!(error.starts_with("unexpected argument '--nope'"), "{error}");
@@ -68,7 +72,7 @@ fn check_missing_maildir(json: bool) -> Output {
         "[accounts.a]\ndefault = true\nmaildir.mailbox = \".\"\nmaildir.root = {:?}\n",
         missing.display().to_string(),
     );
-    std::fs::write(&config, toml).unwrap();
+    fs::write(&config, toml).unwrap();
 
     let config = config.to_str().unwrap();
     let args = ["-c", config, "--backend", "maildir", "account", "check"];
@@ -87,7 +91,7 @@ fn a_failed_check_prints_its_report_and_exits_3() {
     let stdout = text(&output.stdout);
 
     assert_eq!(output.status.code(), Some(3), "{stdout}");
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let row = &json["accounts"][0]["backends"][0];
     assert_eq!(row["backend"], "maildir", "{json}");
     assert_eq!(row["ok"], false, "{json}");
@@ -116,7 +120,7 @@ fn a_failed_check_in_text_prints_its_report_alone_and_exits_3() {
 fn check_store_stamped(stamp: &str) -> (Option<i32>, Value) {
     let home = TempDir::new().unwrap();
     let root = home.path().join("pimdir");
-    let store = io_pimdir::client::PimdirStore::open(&root).unwrap();
+    let store = PimdirStore::open(&root).unwrap();
     store.ensure_collection("cal", "text/calendar").unwrap();
     drop(store);
     rusqlite::Connection::open(root.join("pimdir.db"))
@@ -129,7 +133,7 @@ fn check_store_stamped(stamp: &str) -> (Option<i32>, Value) {
         "[accounts.a]\ndefault = true\npimdir.calendar = \"cal\"\npimdir.root = {:?}\npimdir.hooks.on-alarm-trigger.command = \"true\"\n",
         root.display().to_string(),
     );
-    std::fs::write(&config, toml).unwrap();
+    fs::write(&config, toml).unwrap();
 
     let config = config.to_str().unwrap();
     let args = [
@@ -142,7 +146,7 @@ fn check_store_stamped(stamp: &str) -> (Option<i32>, Value) {
         "check",
     ];
     let output = run(home.path(), &args);
-    let json: Value = serde_json::from_str(&text(&output.stdout)).unwrap();
+    let json: Value = from_str(&text(&output.stdout)).unwrap();
     let row = json["accounts"][0]["backends"][0].clone();
     assert_eq!(row["backend"], "pimdir", "{json}");
     (output.status.code(), row)
@@ -171,7 +175,7 @@ fn a_check_over_a_store_of_a_draft_is_coded_store_version() {
 
     assert!(error.contains("storage-draft-17"), "{row}");
     assert!(error.contains("carillon reads"), "{row}");
-    assert!(error.contains(io_pimdir::sql::FORMAT_VERSION), "{row}");
+    assert!(error.contains(FORMAT_VERSION), "{row}");
     assert!(error.contains("move its directory aside"), "{row}");
     assert!(!error.contains("this program"), "{row}");
 }
@@ -220,7 +224,7 @@ fn a_standard_command_with_no_argument_is_refused_by_clap() {
         let stdout = text(&output.stdout);
 
         assert_eq!(output.status.code(), Some(2), "{command}: {stdout}");
-        let json: Value = serde_json::from_str(&stdout).unwrap();
+        let json: Value = from_str(&stdout).unwrap();
         assert_eq!(json["code"], "usage-invalid", "{json}");
         let error = json["error"].as_str().unwrap();
         assert!(error.contains("--dir"), "{command}: {error}");

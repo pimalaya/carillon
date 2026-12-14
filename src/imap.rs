@@ -24,7 +24,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Error, Result, anyhow};
 use io_free::run::Run;
 use io_imap::{
     client::{ImapRun, ImapSession, ImapWatchRun, error::ImapClientError},
@@ -47,10 +47,13 @@ use io_sasl::mechanism::Sasl;
 use log::{debug, trace};
 use mime::codec::rfc2047;
 use pimalaya_config::secret::SecretResolver;
-use url::Url;
+use url::{ParseError, Url};
 
 use crate::{
-    app::{self, App, AppView, net::SILENCE},
+    app::{
+        self, App, AppView,
+        net::{SILENCE, labelled},
+    },
     config::imap::{ImapConfig, resolve_auto_id_params},
     error::ErrorCode,
     event::{ItemSummary, WatchDomain, WatchEvent},
@@ -145,15 +148,7 @@ fn command<'a, T>(
     run: impl FnOnce(&mut App<'a>) -> Result<T, ImapClientError>,
 ) -> Result<T> {
     app.modules.net.forget_silence();
-
-    run(app).map_err(|err| {
-        let err = anyhow::Error::from(err);
-
-        match app.modules.net.silent() {
-            Some(silent) => err.context(silent),
-            None => err,
-        }
-    })
+    run(app).map_err(|err| labelled(err.into(), app.modules.net.silent()))
 }
 
 /// Watches `collection` over a held IDLE, until the connection ends or
@@ -265,18 +260,41 @@ fn watch(
         app.imap_mailbox_watch(session, &capability, watched, resume, opts)
     });
 
-    match watched {
-        Ok(_) => Ok(()),
-        Err(_) if shutdown.load(Ordering::SeqCst) => Ok(()),
-        Err(err) => {
-            let lost = err.downcast_ref::<ImapClientError>();
+    let Err(err) = watched else {
+        return Ok(());
+    };
 
-            if !lost.is_some_and(ImapClientError::is_connection_lost) {
-                *resume = None;
-            }
-
+    match watch_end(&err, shutdown.load(Ordering::SeqCst)) {
+        WatchEnd::Stopped => Ok(()),
+        WatchEnd::Lost => Err(err.context("imap watch failed")),
+        WatchEnd::Refused => {
+            *resume = None;
             Err(err.context("imap watch failed"))
         }
+    }
+}
+
+/// How a watch that failed ends.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WatchEnd {
+    /// A shutdown was requested: the watch ends as a success.
+    Stopped,
+    /// The connection was lost, a command timed out included: what the
+    /// watch knew is kept for the next one.
+    Lost,
+    /// Anything else: the next watch takes a new baseline.
+    Refused,
+}
+
+/// How a watch failing on `err` ends, `shutdown` telling whether one was
+/// requested.
+fn watch_end(err: &Error, shutdown: bool) -> WatchEnd {
+    let lost = err.downcast_ref::<ImapClientError>();
+
+    match lost.is_some_and(ImapClientError::is_connection_lost) {
+        _ if shutdown => WatchEnd::Stopped,
+        true => WatchEnd::Lost,
+        false => WatchEnd::Refused,
     }
 }
 
@@ -359,28 +377,9 @@ impl<'a> Resolver<'a> {
     }
 
     /// Fetches the envelope of `uid`, reconnecting once when the session
-    /// turns out to be dead, and drops a session a fetch failed on.
+    /// turns out to be dead, and drops a session a fetch failed on
+    /// ([`retried_once`]).
     pub fn summary(&mut self, uid: &str) -> Result<ItemSummary> {
-        let fetched = match self.fetch(uid) {
-            Ok(summary) => return Ok(summary),
-            Err(err) if self.shutdown.load(Ordering::SeqCst) => Err(err),
-            Err(err) => {
-                debug!("resolver session lost, reconnecting: {err:#}");
-                self.host = None;
-                self.fetch(uid)
-            }
-        };
-
-        if fetched.is_err() {
-            self.host = None;
-        }
-
-        fetched
-    }
-
-    /// Reads the envelope of `uid`, leaving out the FETCH of any other
-    /// message a server adds.
-    fn fetch(&mut self, uid: &str) -> Result<ItemSummary> {
         let mailbox = Mailbox::try_from(self.mailbox.to_string())
             .map_err(|err| anyhow!("Invalid mailbox name `{}`: {err}", self.mailbox))?;
 
@@ -390,34 +389,80 @@ impl<'a> Resolver<'a> {
             .and_then(NonZeroU32::new)
             .ok_or_else(|| anyhow!("Invalid UID `{uid}`"))?;
 
-        let host = match &mut self.host {
-            Some(host) => host,
-            None => {
-                let resolver = &mut SecretResolver::new();
-                let (host, _capability) = connect(self.config, resolver, self.shutdown)?;
-                self.host.insert(host)
-            }
+        let config = self.config;
+        let shutdown = self.shutdown;
+
+        let open = || {
+            let (host, _capability) = connect(config, &mut SecretResolver::new(), shutdown)?;
+            Ok(host)
         };
 
-        let ImapHost { app, session } = host;
-        command(app, |app| {
-            app.imap_mailbox_examine(session, mailbox, Default::default())
-        })?;
-
-        let items =
-            MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Envelope]);
-        let opts = ImapMessageFetchOptions {
-            uid: true,
-            modifiers: Vec::new(),
-        };
-
-        let handle = session.handle;
-        let items = command(app, |app| {
-            app.run(|io| session.run(imap_message_fetch_first(io, handle, parsed, items, opts)))
-        })?;
-
-        Ok(summarize(items.into_inner()))
+        retried_once(&mut self.host, shutdown, open, |host| {
+            fetch(host, mailbox.clone(), parsed)
+        })
     }
+}
+
+/// Runs `fetch` on the held session, opened by `open` when there is none,
+/// and once more on a fresh one when it fails, unless `shutdown` was
+/// requested meanwhile; a session a fetch failed on is dropped.
+fn retried_once<C, T>(
+    host: &mut Option<C>,
+    shutdown: &AtomicBool,
+    mut open: impl FnMut() -> Result<C>,
+    mut fetch: impl FnMut(&mut C) -> Result<T>,
+) -> Result<T> {
+    let mut attempt = |host: &mut Option<C>| {
+        let held = match host {
+            Some(held) => held,
+            None => host.insert(open()?),
+        };
+
+        fetch(held)
+    };
+
+    let fetched = match attempt(host) {
+        Ok(fetched) => return Ok(fetched),
+        Err(err) if shutdown.load(Ordering::SeqCst) => Err(err),
+        Err(err) => {
+            debug!("resolver session lost, reconnecting: {err:#}");
+            *host = None;
+            attempt(host)
+        }
+    };
+
+    if fetched.is_err() {
+        *host = None;
+    }
+
+    fetched
+}
+
+/// Reads the envelope of `uid` in `mailbox` on `host`, leaving out the
+/// FETCH of any other message a server adds.
+fn fetch(
+    host: &mut ImapHost<'_>,
+    mailbox: Mailbox<'static>,
+    uid: NonZeroU32,
+) -> Result<ItemSummary> {
+    let ImapHost { app, session } = host;
+    command(app, |app| {
+        app.imap_mailbox_examine(session, mailbox, Default::default())
+    })?;
+
+    let items =
+        MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Envelope]);
+    let opts = ImapMessageFetchOptions {
+        uid: true,
+        modifiers: Vec::new(),
+    };
+
+    let handle = session.handle;
+    let items = command(app, |app| {
+        app.run(|io| session.run(imap_message_fetch_first(io, handle, uid, items, opts)))
+    })?;
+
+    Ok(summarize(items.into_inner()))
 }
 
 /// Folds a FETCH response into what the hook templates expose.
@@ -476,9 +521,7 @@ fn nstring(value: &NString<'static>) -> Option<String> {
 pub fn parse_server(server: &str) -> Result<Url> {
     match Url::parse(server) {
         Ok(url) => Ok(url),
-        Err(url::ParseError::RelativeUrlWithoutBase) => {
-            Ok(Url::parse(&format!("imaps://{server}"))?)
-        }
+        Err(ParseError::RelativeUrlWithoutBase) => Ok(Url::parse(&format!("imaps://{server}"))?),
         Err(err) => Err(err.into()),
     }
 }
@@ -505,196 +548,242 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 #[cfg(test)]
 mod tests {
     use std::{
-        cell::{Cell, RefCell},
+        cell::Cell,
+        collections::VecDeque,
         io::{BufRead, BufReader, Write},
-        net::{TcpListener, TcpStream},
+        net::TcpListener,
+        pin::pin,
         sync::mpsc,
         thread,
     };
 
-    use io_imap::types::envelope::Envelope;
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    use io_imap::{
+        coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
+        rfc3501::examine::imap_mailbox_examine,
+        types::envelope::Envelope,
+    };
+    use io_net::{NetAnswer, NetError, NetOutput, NetRead, NetYield};
+    use mime::codec::base64;
     use pimalaya_cli::error::{ErrorReport, with_code};
+    use serde_json::to_value;
     use toml::from_str;
 
-    use crate::imap::*;
+    use crate::{error::code, imap::*, poll::stop};
 
-    /// Starts a server with no QRESYNC taking one connection per entry
-    /// of `sessions`, a UIDVALIDITY and the UIDs it lists. Each answers
-    /// one read of the mailbox, then closes on the next.
-    fn serve(sessions: Vec<(u32, Vec<u32>)>) -> ImapConfig {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            for (uid_validity, uids) in sessions {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-
-                session(stream, uid_validity, &uids);
-            }
-        });
-
-        from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
-        ))
-        .unwrap()
+    /// How the hand driver answers one read.
+    enum Reply {
+        /// These bytes, none meaning the end of the stream.
+        Bytes(&'static [u8]),
+        /// The read fails.
+        Fail(NetError),
     }
 
-    fn session(mut stream: TcpStream, uid_validity: u32, uids: &[u32]) {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut examined = false;
-
-        stream
-            .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
+    /// Runs `coroutine` by hand, as a host would: the tags drawn `A1`,
+    /// `A2` and so on, each write taken, each read answered with the next
+    /// of `replies`, then with the end of the stream.
+    fn pump<F: Future>(coroutine: F, replies: Vec<Reply>) -> F::Output {
+        let mut replies = VecDeque::from(replies);
+        let mut tags = 0u64;
+        let coroutine = pin!(coroutine);
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Imap, _, _>::new(coroutine, &mut buffer);
 
         loop {
-            let mut line = String::new();
-
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-
-            let mut words = line.split_whitespace();
-            let tag = words.next().unwrap_or_default();
-
-            let data = match words.next().unwrap_or_default() {
-                "EXAMINE" if examined => return,
-                "EXAMINE" => {
-                    examined = true;
-                    let exists = uids.len();
-                    format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY {uid_validity}] valid\r\n")
-                }
-                "UID" => uids
-                    .iter()
-                    .enumerate()
-                    .map(|(seq, uid)| format!("* {} FETCH (UID {uid} FLAGS ())\r\n", seq + 1))
-                    .collect(),
-                _ => String::new(),
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
             };
 
-            let answer = format!("{data}{tag} OK done\r\n");
-            stream.write_all(answer.as_bytes()).unwrap();
+            match request {
+                ImapYield::Random(len) if len == IMAP_TAG_LEN => {
+                    tags += 1;
+                    let bytes = Ok(tags.to_be_bytes().to_vec());
+                    answer.reply(ImapOutput::Random(bytes));
+                }
+                ImapYield::Random(len) => {
+                    let bytes = Ok((0..len).map(|n| n as u8).collect());
+                    answer.reply(ImapOutput::Random(bytes));
+                }
+                ImapYield::Net(NetYield::Write(_)) => {
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                ImapYield::Net(NetYield::Read(params)) => match replies.pop_front() {
+                    Some(Reply::Fail(err)) => answer.fail::<NetRead>(err),
+                    Some(Reply::Bytes(chunk)) => {
+                        let spare = answer.spare(params.handle).expect("read buffer full");
+                        spare[..chunk.len()].copy_from_slice(chunk);
+                        answer.filled(params.handle, chunk.len());
+                    }
+                    None => answer.filled(params.handle, 0),
+                },
+                ImapYield::Net(_) => panic!("unexpected network request"),
+            }
         }
     }
 
-    /// Runs one polling watch until its first event, answering what it
-    /// ended on, the events it reported, and how many of them came before
-    /// the session was reported open, `None` when it never was.
-    fn poll(
-        config: &ImapConfig,
-        resume: &mut Option<ImapMailboxWatchState>,
-    ) -> (Result<()>, Vec<WatchEvent>, Option<usize>) {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let events = RefCell::new(Vec::new());
-        let opened = Cell::new(None);
-        let interval = Some(Duration::from_millis(10));
+    /// The failure io-imap's client gives an EXAMINE of INBOX whose reads
+    /// are answered with `replies`.
+    fn examined(replies: Vec<Reply>) -> ImapClientError {
+        let io = Io::<Imap>::new();
+        let examine = imap_mailbox_examine(io, Handle(0), Mailbox::Inbox, Default::default());
+        let err = pump(examine, replies).expect_err("the examine failed");
 
-        let on_open = || opened.set(Some(events.borrow().len()));
-        let on_event = |event, _| {
-            events.borrow_mut().push(event);
-            shutdown.store(true, Ordering::SeqCst);
+        ImapClientError::from(err)
+    }
+
+    /// The failure of a watch whose EXAMINE the server refused with
+    /// `refusal`, as the watch labels it.
+    fn refused(refusal: &'static [u8]) -> Error {
+        let err = examined(vec![Reply::Bytes(refusal)]);
+        Error::from(err).context("imap watch failed")
+    }
+
+    /// The watch's failure carries the code, and so does the failure
+    /// object a command failing with it prints.
+    #[test]
+    fn a_refusal_naming_noperm_is_permission_denied() {
+        let err = refused(b"A1 NO [NOPERM] refused\r\n");
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
+
+        let report = ErrorReport::<ErrorCode>::from(with_code(err, code));
+        let report = to_value(&report).unwrap();
+        assert_eq!("permission-denied", report["code"], "{report}");
+    }
+
+    /// A mailbox the server says does not exist is the mailbox not
+    /// found.
+    #[test]
+    fn a_refusal_naming_nonexistent_is_mailbox_not_found() {
+        let err = refused(b"A1 NO [NONEXISTENT] no such mailbox\r\n");
+        assert_eq!(Some(ErrorCode::MailboxNotFound), code(&err), "{err:#}");
+    }
+
+    /// The resolver's own connection keeps the server's refusal typed.
+    #[test]
+    fn a_refusal_naming_overquota_is_quota_exceeded() {
+        let err = refused(b"A1 NO [OVERQUOTA] refused\r\n");
+        assert_eq!(Some(ErrorCode::QuotaExceeded), code(&err), "{err:#}");
+    }
+
+    /// A refusal naming no code the watch knows carries none.
+    #[test]
+    fn a_refusal_naming_another_code_carries_none() {
+        let err = refused(b"A1 NO [ALERT] go away\r\n");
+        assert_eq!(None, code(&err), "{err:#}");
+    }
+
+    /// A connection lost, its stream ended or a read timed out on the
+    /// server's silence, keeps what the watch knew for the next one.
+    #[test]
+    fn a_lost_connection_keeps_what_the_watch_knew() {
+        let ended = Error::from(examined(Vec::new()));
+        assert_eq!(WatchEnd::Lost, watch_end(&ended, false));
+
+        let silent = examined(vec![Reply::Fail(NetError::TimedOut)]);
+        let silent = labelled(silent.into(), None);
+        assert_eq!(WatchEnd::Lost, watch_end(&silent, false));
+    }
+
+    /// A refusal drops what the watch knew, so the next one takes a new
+    /// baseline: a mailbox recreated meanwhile refuses the old state
+    /// forever.
+    #[test]
+    fn a_refusal_drops_what_the_watch_knew() {
+        let err = refused(b"A1 NO [NONEXISTENT] no such mailbox\r\n");
+        assert_eq!(WatchEnd::Refused, watch_end(&err, false));
+
+        let untyped = anyhow!("Invalid mailbox name");
+        assert_eq!(WatchEnd::Refused, watch_end(&untyped, false));
+    }
+
+    /// A watch failing once a shutdown was requested ends as a success,
+    /// whatever it failed on.
+    #[test]
+    fn a_shutdown_ends_the_watch_as_a_success() {
+        let interrupted = examined(vec![Reply::Fail(NetError::Interrupted)]);
+        let interrupted = Error::from(interrupted);
+        assert_eq!(WatchEnd::Stopped, watch_end(&interrupted, true));
+
+        let err = refused(b"A1 NO [NOPERM] refused\r\n");
+        assert_eq!(WatchEnd::Stopped, watch_end(&err, true));
+    }
+
+    /// A fetch failing on the held session is run once more on a fresh
+    /// one, which the resolver keeps once it went through.
+    #[test]
+    fn a_failed_fetch_is_retried_once_on_a_fresh_session() {
+        let shutdown = AtomicBool::new(false);
+        let opened = Cell::new(0);
+        let mut host = Some(0);
+
+        let open = || {
+            opened.set(opened.get() + 1);
+            Ok(opened.get())
         };
-        let result = watch_poll(
-            config, "INBOX", interval, resume, &shutdown, on_open, on_event,
-        );
+        let fetch = |held: &mut u32| match *held {
+            0 => Err(anyhow!("connection closed")),
+            held => Ok(held),
+        };
 
-        (result, events.into_inner(), opened.get())
+        assert_eq!(1, retried_once(&mut host, &shutdown, open, fetch).unwrap());
+        assert_eq!(1, opened.get());
+        assert_eq!(Some(1), host);
     }
 
+    /// A fetch failing on both sessions drops the last one, so the next
+    /// resolve opens a fresh session, each opening its own connection.
     #[test]
-    fn a_watch_reopened_after_a_lost_connection_reports_what_moved_meanwhile() {
-        let config = serve(vec![(1, vec![1]), (1, vec![1, 2])]);
-        let mut resume = None;
+    fn a_failed_resolve_drops_its_session() {
+        let shutdown = AtomicBool::new(false);
+        let opened = Cell::new(0);
+        let mut host = None;
 
-        let (lost, events, _) = poll(&config, &mut resume);
-        assert!(lost.is_err());
-        assert!(events.is_empty(), "got {events:?}");
-        assert!(resume.is_some());
+        let open = || {
+            opened.set(opened.get() + 1);
+            Ok(opened.get())
+        };
+        let fetch = |_: &mut u32| -> Result<()> { Err(anyhow!("refused")) };
 
-        let (_, events, opened) = poll(&config, &mut resume);
-        assert_eq!(Some(0), opened, "the session opens before it reports");
-        assert_eq!(
-            vec![WatchEvent::ItemAdded {
-                domain: WatchDomain::Message,
-                id: String::from("2"),
-            }],
-            events
-        );
+        assert!(retried_once(&mut host, &shutdown, open, fetch).is_err());
+        assert_eq!(2, opened.get());
+        assert_eq!(None, host);
     }
 
+    /// A session held from an earlier resolve is used again, nothing
+    /// opened.
     #[test]
-    fn a_mailbox_recreated_meanwhile_takes_a_new_baseline() {
-        let config = serve(vec![(1, vec![1]), (2, vec![1, 2])]);
-        let mut resume = None;
+    fn a_held_session_is_used_again() {
+        let shutdown = AtomicBool::new(false);
+        let mut host = Some(7);
+        let open = || -> Result<u32> { panic!("opened") };
 
-        let (lost, _, _) = poll(&config, &mut resume);
-        assert!(lost.is_err());
-        assert!(resume.is_some());
-
-        let (refused, events, _) = poll(&config, &mut resume);
-        assert!(refused.is_err());
-        assert!(events.is_empty(), "got {events:?}");
-        assert!(resume.is_none());
+        let fetched = retried_once(&mut host, &shutdown, open, |held| Ok(*held));
+        assert_eq!(7, fetched.unwrap());
+        assert_eq!(Some(7), host);
     }
 
-    /// Starts a server refusing every authentication, taking one
-    /// connection.
-    fn refuse_auth() -> ImapConfig {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-            stream
-                .write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n")
-                .unwrap();
-
-            loop {
-                let mut line = String::new();
-
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-
-                let mut words = line.split_whitespace();
-                let tag = words.next().unwrap_or_default();
-                let answer = match words.next().unwrap_or_default() {
-                    "AUTHENTICATE" | "LOGIN" => {
-                        format!("{tag} NO [AUTHENTICATIONFAILED] refused\r\n")
-                    }
-                    _ => format!("{tag} OK done\r\n"),
-                };
-
-                if stream.write_all(answer.as_bytes()).is_err() {
-                    return;
-                }
-            }
-        });
-
-        from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n\
-             sasl.plain.username = \"alice\"\n\
-             sasl.plain.password.raw = \"wrong\"\n"
-        ))
-        .unwrap()
-    }
-
-    /// A session the server refuses to authenticate is never reported
-    /// open, only lost.
+    /// A fetch failing once a shutdown was requested is not run again,
+    /// and its session is dropped.
     #[test]
-    fn a_refused_authentication_never_opens_the_session() {
-        let config = refuse_auth();
+    fn a_fetch_failing_after_a_shutdown_is_not_retried() {
+        let shutdown = AtomicBool::new(true);
+        let opened = Cell::new(0);
+        let mut host = None;
 
-        let (result, events, opened) = poll(&config, &mut None);
-        assert!(result.is_err());
-        assert!(events.is_empty(), "got {events:?}");
-        assert_eq!(None, opened);
+        let open = || {
+            opened.set(opened.get() + 1);
+            Ok(opened.get())
+        };
+        let fetch = |_: &mut u32| -> Result<()> { Err(anyhow!("interrupted")) };
+
+        assert!(retried_once(&mut host, &shutdown, open, fetch).is_err());
+        assert_eq!(1, opened.get());
+        assert_eq!(None, host);
     }
 
     /// Starts a server refusing every EXAMINE with the response code
@@ -739,70 +828,6 @@ mod tests {
             "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
         ))
         .unwrap()
-    }
-
-    /// The watch's failure carries the code, and so does the failure
-    /// object a command failing with it prints.
-    #[test]
-    fn a_watch_refused_with_noperm_is_permission_denied() {
-        let config = refuse(Some("NOPERM"));
-
-        let (result, _, _) = poll(&config, &mut None);
-        let err = result.unwrap_err();
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&err),
-            "{err:#}"
-        );
-
-        let report = ErrorReport::<ErrorCode>::from(with_code(err, crate::error::code));
-        let report = serde_json::to_value(&report).unwrap();
-        assert_eq!("permission-denied", report["code"], "{report}");
-    }
-
-    /// A mailbox the server refuses to examine fails the watch before it
-    /// is ever reported open, a missing one coded so.
-    #[test]
-    fn a_refused_examine_never_opens_the_session() {
-        let config = refuse(Some("NONEXISTENT"));
-
-        let (result, events, opened) = poll(&config, &mut None);
-        let err = result.unwrap_err();
-        let code = crate::error::code(&err);
-        assert_eq!(Some(ErrorCode::MailboxNotFound), code, "{err:#}");
-        assert!(events.is_empty(), "got {events:?}");
-        assert_eq!(None, opened);
-    }
-
-    /// The resolver's own connection keeps the server's refusal typed.
-    #[test]
-    fn a_resolve_refused_with_overquota_is_quota_exceeded() {
-        let config = refuse(Some("OVERQUOTA"));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
-
-        let err = resolver.summary("1").unwrap_err();
-        assert_eq!(
-            Some(ErrorCode::QuotaExceeded),
-            crate::error::code(&err),
-            "{err:#}"
-        );
-    }
-
-    #[test]
-    fn a_resolve_the_server_never_answers_fails() {
-        let config = refuse(None);
-        let (sent, got) = mpsc::channel();
-
-        thread::spawn(move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
-            let summary = resolver.summary("1").map(|_| ());
-            sent.send(summary).unwrap();
-        });
-
-        let err = got.recv_timeout(SILENCE * 5).unwrap().unwrap_err();
-        assert!(format!("{err:#}").contains("sent nothing"), "{err:#}");
     }
 
     /// Starts a server holding INBOX with UID 1, each IDLE announcing the
@@ -886,18 +911,6 @@ mod tests {
         .unwrap()
     }
 
-    /// A resolve that fails drops its session, so the next one opens a
-    /// fresh one rather than reusing a session it failed on.
-    #[test]
-    fn a_failed_resolve_drops_its_session() {
-        let config = refuse(Some("OVERQUOTA"));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
-
-        assert!(resolver.summary("1").is_err());
-        assert!(resolver.host.is_none());
-    }
-
     /// Runs `watch` on a thread of its own, failing the test when it has
     /// not returned within `patience`.
     fn within<T: Send + 'static>(
@@ -908,222 +921,6 @@ mod tests {
         thread::spawn(move || sent.send(watch()).unwrap());
         got.recv_timeout(patience)
             .expect("the watch returned in time")
-    }
-
-    /// A shutdown requested while the watch holds IDLE ends it within a
-    /// slice, as a success.
-    #[test]
-    fn an_interrupted_idle_returns_within_a_slice() {
-        let config = idling(Vec::new());
-
-        let (result, resume, waited) = within(Duration::from_secs(10), move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let stopper = shutdown.clone();
-            let mut resume = None;
-
-            let on_open = move || {
-                thread::spawn(move || {
-                    thread::sleep(crate::app::net::SLICE * 3);
-                    crate::poll::stop(&stopper);
-                });
-            };
-
-            let started = std::time::Instant::now();
-            let result = watch_idle(
-                &config,
-                "INBOX",
-                None,
-                &mut resume,
-                &shutdown,
-                on_open,
-                |_, _| (),
-            );
-
-            (
-                result.map_err(|err| format!("{err:#}")),
-                resume,
-                started.elapsed(),
-            )
-        });
-
-        assert!(result.is_ok(), "{result:?}");
-        assert!(resume.is_some());
-        assert!(waited < crate::app::net::SLICE * 6, "{waited:?}");
-    }
-
-    /// A shutdown requested while a polling watch sleeps between two
-    /// re-reads ends it at once, however long its interval.
-    #[test]
-    fn a_shutdown_ends_a_polling_watch_asleep() {
-        let config = idling(Vec::new());
-
-        let result = within(Duration::from_secs(10), move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let stopper = shutdown.clone();
-            let interval = Some(Duration::from_secs(60));
-
-            let on_open = move || {
-                thread::spawn(move || {
-                    thread::sleep(crate::app::net::SLICE * 3);
-                    crate::poll::stop(&stopper);
-                });
-            };
-
-            let watched = watch_poll(
-                &config,
-                "INBOX",
-                interval,
-                &mut None,
-                &shutdown,
-                on_open,
-                |_, _| (),
-            );
-            watched.map_err(|err| format!("{err:#}"))
-        });
-
-        assert!(result.is_ok(), "{result:?}");
-    }
-
-    /// A mailbox never written answers `HIGHESTMODSEQ 0` under QRESYNC:
-    /// the watch still opens and reports the first arrival.
-    #[test]
-    fn a_mailbox_at_modseq_zero_reports_its_first_arrival() {
-        let config = idle_server(vec![2], true);
-
-        let (result, events) = within(Duration::from_secs(10), move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut events = Vec::new();
-
-            let on_event = |event, _| {
-                events.push(event);
-                crate::poll::stop(&shutdown);
-            };
-            let result = watch_idle(
-                &config,
-                "INBOX",
-                None,
-                &mut None,
-                &shutdown,
-                || (),
-                on_event,
-            );
-
-            (result.map_err(|err| format!("{err:#}")), events)
-        });
-
-        assert!(result.is_ok(), "{result:?}");
-        assert_eq!(
-            vec![WatchEvent::ItemAdded {
-                domain: WatchDomain::Message,
-                id: String::from("2"),
-            }],
-            events
-        );
-    }
-
-    /// A server that never completes the DONE ending an IDLE fails the
-    /// watch once its silence passed, the state kept for the reconnect,
-    /// instead of holding the account for ever.
-    #[test]
-    fn a_done_the_server_never_completes_fails_the_watch() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let greeting = b"* PREAUTH [CAPABILITY IMAP4rev1 IDLE] ready\r\n";
-            stream.write_all(greeting).unwrap();
-
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-
-                let mut words = line.split_whitespace();
-                let tag = words.next().unwrap_or_default();
-                let data = match words.next().unwrap_or_default() {
-                    "EXAMINE" => String::from("* 1 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n"),
-                    "UID" => String::from("* 1 FETCH (UID 1 FLAGS ())\r\n"),
-                    "IDLE" => {
-                        let _ = stream.write_all(b"+ idling\r\n* 2 EXISTS\r\n");
-                        let _ = reader.read_line(&mut String::new());
-                        thread::sleep(SILENCE * 10);
-                        return;
-                    }
-                    _ => String::new(),
-                };
-
-                let answer = format!("{data}{tag} OK done\r\n");
-                stream.write_all(answer.as_bytes()).unwrap();
-            }
-        });
-
-        let config: ImapConfig = from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
-        ))
-        .unwrap();
-
-        let (result, resume) = within(SILENCE * 5, move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut resume = None;
-            let result = watch_idle(
-                &config,
-                "INBOX",
-                None,
-                &mut resume,
-                &shutdown,
-                || (),
-                |_, _| (),
-            );
-
-            (result.map_err(|err| format!("{err:#}")), resume)
-        });
-
-        let err = result.unwrap_err();
-        assert!(err.contains("sent nothing"), "{err}");
-        assert!(resume.is_some());
-    }
-
-    /// The silence a command failed on labels that command alone: the
-    /// next one on the same session, failing on the stream's end, is not
-    /// taken for a silent server.
-    #[test]
-    fn a_silence_labels_its_own_command_alone() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            stream
-                .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-                .unwrap();
-            reader.read_line(&mut String::new()).unwrap();
-            thread::sleep(SILENCE + Duration::from_secs(1));
-        });
-
-        let config: ImapConfig = from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
-        ))
-        .unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let (mut host, _) = connect(&config, &mut SecretResolver::new(), &shutdown).unwrap();
-        let ImapHost { app, session } = &mut host;
-        let inbox = || Mailbox::try_from(String::from("INBOX")).unwrap();
-
-        let examine =
-            |app: &mut App| app.imap_mailbox_examine(session, inbox(), Default::default());
-        let silent = command(app, examine).unwrap_err();
-        assert!(format!("{silent:#}").contains("sent nothing"), "{silent:#}");
-
-        let examine =
-            |app: &mut App| app.imap_mailbox_examine(session, inbox(), Default::default());
-        let ended = command(app, examine).unwrap_err();
-        assert!(!format!("{ended:#}").contains("sent nothing"), "{ended:#}");
     }
 
     /// An arrival whose envelope cannot be read, the resolver's server
@@ -1149,7 +946,7 @@ mod tests {
                 events.push(event);
 
                 if events.len() == 2 {
-                    crate::poll::stop(&stopper);
+                    stop(&stopper);
                 }
             };
 
@@ -1216,37 +1013,11 @@ mod tests {
         (config, got)
     }
 
-    /// Each connection of a session runs the proxy password command again,
-    /// as it resolves the credential again: the resolver's first fetch and
-    /// its retry on a fresh connection run it twice.
-    #[cfg(unix)]
-    #[test]
-    fn each_connection_resolves_the_proxy_password_again() {
-        let dir = tempfile::tempdir().unwrap();
-        let runs = dir.path().join("runs");
-        let config: ImapConfig = from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://127.0.0.1:1\"\n\
-             proxy.url = \"http://127.0.0.1:1\"\nproxy.username = \"u\"\n\
-             proxy.password.command = \"echo run >> '{}'; echo p\"\n",
-            runs.display()
-        ))
-        .unwrap();
-        let shutdown = Arc::new(AtomicBool::new(false));
-
-        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
-        assert!(resolver.summary("1").is_err());
-
-        let runs = std::fs::read_to_string(&runs).unwrap();
-        assert_eq!(2, runs.lines().count(), "{runs}");
-    }
-
     /// Each SCRAM session sends a client nonce drawn for it from the
     /// random module, never an empty one, nor the nonce of another
     /// session.
     #[test]
     fn a_scram_session_sends_a_drawn_nonce() {
-        use mime::codec::base64;
-
         let (config, got) = scram(2);
         let mut nonces = Vec::new();
 

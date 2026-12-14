@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use serde_json::Value;
+use serde_json::{Value, from_slice, from_str, json};
 use tempfile::TempDir;
 
 /// Runs the binary with `--json`, the configuration `toml` and `args`.
@@ -48,7 +48,7 @@ fn run_in(home: &Path, config: &Path, args: &[&str]) -> Output {
 fn failure(output: &Output) -> Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
-    serde_json::from_str(&stdout).unwrap()
+    from_str(&stdout).unwrap()
 }
 
 /// The commands taking one account or every one, `check` the hidden
@@ -139,12 +139,12 @@ fn account_list_prints_every_account_and_its_backends() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{stdout}");
 
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let declared = [
         ("maildir", cfg!(feature = "maildir")),
         ("caldav", cfg!(feature = "caldav")),
     ];
-    let expected = serde_json::json!({"accounts": [
+    let expected = json!({"accounts": [
         {"name": "perso", "default": false, "backends": [], "notBuilt": []},
         {
             "name": "work",
@@ -187,7 +187,7 @@ work   maildir,caldav  default
 #[test]
 fn account_list_takes_no_account() {
     let output = run("[accounts.perso]\n[accounts.work]\n", &["account", "list"]);
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0), "{json}");
     assert_eq!(json["accounts"].as_array().unwrap().len(), 2, "{json}");
@@ -294,10 +294,7 @@ fn a_pinned_backend_the_account_lacks_is_capability_missing() {
     let output = watch.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
-    let lines: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let lines: Vec<Value> = stdout.lines().map(|line| from_str(line).unwrap()).collect();
     assert_eq!(lines[0]["event"], "session-lost", "{stdout}");
     assert_eq!(lines[0]["code"], "capability-missing", "{stdout}");
     assert_eq!(
@@ -336,11 +333,11 @@ fn a_check_row_names_the_tls_its_backend_inherited() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(3), "{stdout}");
 
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let account = &json["accounts"][0];
     assert_eq!(account["account"], "a", "{json}");
 
-    let tls = serde_json::json!({
+    let tls = json!({
         "provider": null,
         "crypto": "ring",
         "cert": "/etc/carillon/imap.pem",
@@ -374,7 +371,7 @@ fn maildir_check(dirs: &[&str], mailbox: &str) -> (Option<i32>, Value) {
 
     let output = run_in(home.path(), &path, &["account", "check"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     (
         output.status.code(),
         json["accounts"][0]["backends"][0].clone(),

@@ -641,13 +641,16 @@ impl PollWatchConfig {
 
 #[cfg(all(test, feature = "imap"))]
 mod tests {
-    use std::io::Write;
+    use std::{fs, io::Write};
 
     use pimalaya_config::secret::{Secret, SecretResolver};
     use secrecy::SecretString;
-    use tempfile::NamedTempFile;
+    use tempfile::{NamedTempFile, tempdir};
+    use toml::{Value, from_str};
 
-    use super::*;
+    use crate::config::*;
+    #[cfg(all(feature = "caldav", feature = "jmap"))]
+    use crate::jmap::parse_server;
 
     #[cfg(api)]
     use crate::config::api::ApiWatchConfig;
@@ -694,9 +697,9 @@ mod tests {
     fn a_path_that_is_not_utf8_is_read_exactly() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let path = dir.path().join(OsStr::from_bytes(b"carillon-\xff.toml"));
-        std::fs::write(&path, document("")).unwrap();
+        fs::write(&path, document("")).unwrap();
 
         let config = Config::load(&[path]).expect("load the config");
         assert!(config.accounts.contains_key("perso"));
@@ -704,11 +707,10 @@ mod tests {
 
     #[test]
     fn an_unset_alpn_is_told_apart_from_an_empty_one() {
-        let unset: Config = toml::from_str(&document("")).expect("parse the config");
-        let empty: Config =
-            toml::from_str(&document("imap.alpn = []\n")).expect("parse the config");
+        let unset: Config = from_str(&document("")).expect("parse the config");
+        let empty: Config = from_str(&document("imap.alpn = []\n")).expect("parse the config");
         let listed: Config =
-            toml::from_str(&document("imap.alpn = [\"imap\"]\n")).expect("parse the config");
+            from_str(&document("imap.alpn = [\"imap\"]\n")).expect("parse the config");
 
         let alpn = |config: &Config| config.accounts["perso"].imap.as_ref().unwrap().alpn.clone();
 
@@ -720,7 +722,7 @@ mod tests {
     #[test]
     fn the_account_proxy_is_inherited_unless_the_backend_names_one() {
         let proxy = |extra: &str| {
-            let config: Config = toml::from_str(&document(extra)).expect("parse the config");
+            let config: Config = from_str(&document(extra)).expect("parse the config");
             let config = config.with_inherited_network();
             let imap = config.accounts["perso"].imap.clone().unwrap();
             imap.proxy.map(|proxy| proxy.url)
@@ -742,7 +744,7 @@ mod tests {
     #[test]
     fn the_account_tls_is_inherited_field_by_field() {
         let tls = |extra: &str| {
-            let config: Config = toml::from_str(&document(extra)).expect("parse the config");
+            let config: Config = from_str(&document(extra)).expect("parse the config");
             let config = config.with_inherited_network();
             config.accounts["perso"].imap.clone().unwrap().tls
         };
@@ -769,7 +771,7 @@ mod tests {
         assert_eq!(client.cert, PathBuf::from("/imap-me.pem"));
         assert_eq!(client.key, PathBuf::from("/imap-me.key"));
 
-        let err = toml::from_str::<Config>(&document("tls.client.cert = \"/me.pem\"\n"));
+        let err = from_str::<Config>(&document("tls.client.cert = \"/me.pem\"\n"));
         let err = err.expect_err("a certificate without its key").to_string();
         assert!(err.contains("missing field `key`"), "{err}");
     }
@@ -790,7 +792,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_refused_proxy_runs_no_password_command() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let runs = dir.path().join("runs");
         let line = format!("echo run >> '{}'; echo p", runs.display());
         let password = Secret::Command(CommandConfig::Shell(line));
@@ -830,7 +832,7 @@ mod tests {
              jmap.auth.bearer.token.raw = \"token\"\n\
              {extra}"
         );
-        let config: Config = toml::from_str(&document)?;
+        let config: Config = from_str(&document)?;
         config.accounts["perso"].validate()?;
 
         Ok(config)
@@ -905,7 +907,7 @@ mod tests {
     #[test]
     fn a_notification_is_refused_by_a_build_that_cannot_show_it() {
         let document = document("imap.hooks.on-message-add.notify.summary = \"$id\"\n");
-        let err = toml::from_str::<Config>(&document).expect_err("no notify feature");
+        let err = from_str::<Config>(&document).expect_err("no notify feature");
 
         assert!(err.to_string().contains("`notify` cargo feature"), "{err}");
     }
@@ -914,7 +916,7 @@ mod tests {
     #[test]
     fn an_alarm_hook_is_a_calendar_s() {
         let read = |block: &str| -> Result<Config> {
-            let config: Config = toml::from_str(&format!("[accounts.perso]\n{block}"))?;
+            let config: Config = from_str(&format!("[accounts.perso]\n{block}"))?;
             config.accounts["perso"].validate()?;
             Ok(config)
         };
@@ -964,7 +966,7 @@ mod tests {
         use crate::birthday::BirthdayRule;
 
         let read = |block: &str| -> Result<Config> {
-            let config: Config = toml::from_str(&format!("[accounts.perso]\n{block}"))?;
+            let config: Config = from_str(&format!("[accounts.perso]\n{block}"))?;
             config.accounts["perso"].validate()?;
             Ok(config)
         };
@@ -1067,7 +1069,7 @@ mod tests {
     #[cfg(api)]
     fn api(block: &str) -> Result<Config> {
         let document = format!("[accounts.perso]\n{block}");
-        let config: Config = toml::from_str(&document)?;
+        let config: Config = from_str(&document)?;
         config.accounts["perso"].validate()?;
 
         Ok(config)
@@ -1162,7 +1164,7 @@ mod tests {
         }
 
         for (level, document) in documents {
-            let err = toml::from_str::<Config>(&document).expect_err(level);
+            let err = from_str::<Config>(&document).expect_err(level);
             let err = err.to_string();
             assert!(err.contains("unknown field `colour`"), "{level}: {err}");
         }
@@ -1173,7 +1175,7 @@ mod tests {
     #[test]
     fn a_duration_takes_seconds_or_a_unit() {
         let read = |line: &str| {
-            let config: Config = toml::from_str(&document(line)).expect(line);
+            let config: Config = from_str(&document(line)).expect(line);
             config.accounts["perso"].imap.clone().unwrap().watch
         };
 
@@ -1191,7 +1193,7 @@ mod tests {
         assert_eq!(idle.timeout(), Some(Duration::from_secs(7200)));
 
         let line = "imap.watch.poll.interval = \"5 minutes\"\n";
-        let err = toml::from_str::<Config>(&document(line)).expect_err(line);
+        let err = from_str::<Config>(&document(line)).expect_err(line);
         assert!(err.to_string().contains("Invalid duration"), "{err}");
     }
 
@@ -1205,7 +1207,7 @@ mod tests {
                  jmap.auth.bearer.token.raw = \"token\"\n\
                  jmap.watch.push.ping = {value}\n"
             );
-            let config: Config = toml::from_str(&document(&line)).expect(&line);
+            let config: Config = from_str(&document(&line)).expect(&line);
             let jmap = config.accounts["perso"].jmap.clone().unwrap();
             let Some(JmapWatchConfig::Push(push)) = jmap.watch else {
                 panic!("{line}: a push");
@@ -1257,7 +1259,7 @@ mod tests {
         ));
 
         for (line, key) in cases {
-            let err = toml::from_str::<Config>(&document(line)).expect_err(line);
+            let err = from_str::<Config>(&document(line)).expect_err(line);
             let err = err.to_string();
             let unknown = format!("unknown field `{key}`");
 
@@ -1275,7 +1277,7 @@ mod tests {
              imap.sasl.plain.password.cmd = \"pass show imap\"\n\
              imap.hooks.on-message-add.command = \"true\"\n",
         );
-        let config: Config = toml::from_str(&document).expect("the aliases");
+        let config: Config = from_str(&document).expect("the aliases");
         let imap = config.accounts["perso"].imap.as_ref().unwrap();
 
         assert!(imap.hooks.on_message_add.is_some());
@@ -1291,7 +1293,7 @@ mod tests {
     fn a_hook_reads_cmd_as_its_command() {
         let line = "imap.hooks.on-message-add.cmd = \"true\"\n\
                     imap.hooks.on-flag-add.cmd = [\"notify-send\", \"$flag\"]\n";
-        let config: Config = toml::from_str(&document(line)).expect("the alias");
+        let config: Config = from_str(&document(line)).expect("the alias");
         let hooks = &config.accounts["perso"].imap.as_ref().unwrap().hooks;
 
         let add = hooks.on_message_add.as_ref().unwrap().command.as_ref();
@@ -1306,7 +1308,7 @@ mod tests {
 
         let both = "imap.hooks.on-message-add.cmd = \"true\"\n\
                     imap.hooks.on-message-add.command = \"true\"\n";
-        let err = toml::from_str::<Config>(&document(both)).expect_err("two commands");
+        let err = from_str::<Config>(&document(both)).expect_err("two commands");
         assert!(err.to_string().contains("command"), "{err}");
     }
 
@@ -1317,7 +1319,7 @@ mod tests {
                     imap.hooks.on-message-add.timeout = \"90s\"\n\
                     imap.hooks.on-flag-add.command = \"true\"\n\
                     imap.hooks.on-flag-add.timeout = 5\n";
-        let config: Config = toml::from_str(&document(line)).expect("the timeouts");
+        let config: Config = from_str(&document(line)).expect("the timeouts");
         let hooks = &config.accounts["perso"].imap.as_ref().unwrap().hooks;
 
         let add = hooks.on_message_add.as_ref().unwrap().timeout;
@@ -1327,7 +1329,7 @@ mod tests {
 
         let zero = "imap.hooks.on-message-add.command = \"true\"\n\
                     imap.hooks.on-message-add.timeout = 0\n";
-        let err = toml::from_str::<Config>(&document(zero)).expect_err("zero");
+        let err = from_str::<Config>(&document(zero)).expect_err("zero");
         assert!(err.to_string().contains("timeout of zero"), "{err}");
     }
 
@@ -1340,7 +1342,7 @@ mod tests {
                       caldav.server = \"http://localhost:5232\"\n\
                       carddav.addressbook = \"book\"\n\
                       carddav.home = \"http://localhost:5232/alice/\"\n";
-        let config: Config = toml::from_str(&document(blocks)).expect("no auth");
+        let config: Config = from_str(&document(blocks)).expect("no auth");
         let account = &config.accounts["perso"];
 
         let caldav = account.caldav.as_ref().unwrap();
@@ -1357,16 +1359,16 @@ mod tests {
         let hint = "Host `b\u{fc}cher.example` is not ASCII: write it in its Punycode form";
 
         for server in ["https://b\u{fc}cher.example/jmap", "b\u{fc}cher.example"] {
-            let err = crate::jmap::parse_server(server).unwrap_err();
+            let err = parse_server(server).unwrap_err();
             assert!(err.to_string().contains(hint), "{server}: {err}");
         }
 
         let home = "caldav.calendar = \"work\"\n\
                     caldav.home = \"https://alice@b\u{fc}cher.example:8443/cal/\"\n";
-        let err = toml::from_str::<Config>(&document(home)).unwrap_err();
+        let err = from_str::<Config>(&document(home)).unwrap_err();
         assert!(err.to_string().contains(hint), "{err}");
 
-        let url = crate::jmap::parse_server("https://xn--bcher-kva.example/jmap").unwrap();
+        let url = parse_server("https://xn--bcher-kva.example/jmap").unwrap();
         assert_eq!(Some("xn--bcher-kva.example"), url.host_str());
     }
 
@@ -1377,14 +1379,14 @@ mod tests {
     fn a_dav_block_takes_a_server_or_a_pinned_home() {
         let home = "caldav.calendar = \"work\"\n\
                     caldav.home = \"https://dav.example.org/cal/alice/\"\n";
-        let config: Config = toml::from_str(&document(home)).expect("a home");
+        let config: Config = from_str(&document(home)).expect("a home");
         config.accounts["perso"].validate().expect("a pinned home");
         let caldav = config.accounts["perso"].caldav.as_ref().unwrap();
         assert_eq!(None, caldav.server);
         assert_eq!("/cal/alice/", caldav.home.as_ref().unwrap().path());
 
         let neither = "carddav.addressbook = \"default\"\n";
-        let config: Config = toml::from_str(&document(neither)).expect("a block");
+        let config: Config = from_str(&document(neither)).expect("a block");
         let err = config.accounts["perso"].validate().expect_err("no route");
         let err = format!("{err:#}");
         assert!(err.contains("`carddav` needs `server`, or `home`"), "{err}");
@@ -1399,7 +1401,7 @@ mod tests {
                     pimdir.calendar = \"cal\"\n\
                     pimdir.account = \"work\"\n\
                     pimdir.hooks.on-alarm-trigger.command = \"true\"\n";
-        let config: Config = toml::from_str(&document(line)).expect("an account");
+        let config: Config = from_str(&document(line)).expect("an account");
         let pimdir = config.accounts["perso"].pimdir.as_ref().unwrap();
 
         assert_eq!(Some("work"), pimdir.account.as_deref());
@@ -1410,7 +1412,7 @@ mod tests {
     #[test]
     fn a_sample_argv_hook_naming_a_variable_runs_through_a_shell() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.sample.toml");
-        let sample = std::fs::read_to_string(&path).unwrap();
+        let sample = fs::read_to_string(&path).unwrap();
         let mut seen = 0;
 
         for line in sample.lines() {
@@ -1422,12 +1424,12 @@ mod tests {
                 continue;
             }
 
-            let value: toml::Value = toml::from_str(&format!("argv = [{value}")).unwrap();
+            let value: Value = from_str(&format!("argv = [{value}")).unwrap();
             let argv: Vec<&str> = value["argv"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(toml::Value::as_str)
+                .filter_map(Value::as_str)
                 .collect();
             seen += 1;
 
@@ -1444,7 +1446,7 @@ mod tests {
     #[test]
     fn the_sample_names_every_hook() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.sample.toml");
-        let sample = std::fs::read_to_string(&path).unwrap();
+        let sample = fs::read_to_string(&path).unwrap();
 
         for hook in [
             "on-message-add",
@@ -1475,7 +1477,7 @@ mod tests {
 
         use tempfile::NamedTempFile;
 
-        use super::*;
+        use crate::config::tests::*;
 
         /// Checks config.sample.toml parses as written and once per rank
         /// fully uncommented, `example` its only account and the default

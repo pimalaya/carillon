@@ -29,6 +29,7 @@ use io_gmail::v1::{
     history_poll::GMAIL_HISTORY_POLL_MAX_PAGES,
     rest::{
         history::{GmailHistory, list::GmailHistoryListParams},
+        labels::GmailLabel,
         messages::{GmailMessage, GmailMessageFormat},
     },
     send::GmailSendError,
@@ -245,14 +246,13 @@ impl Watched {
 
             records.extend(page.history);
 
-            match page.next_page_token {
-                Some(token) if page_token.as_ref() != Some(&token) => page_token = Some(token),
-                Some(_) => break,
-                None => {
-                    let next = page.history_id.filter(|id| !id.is_empty());
-                    let next = next.unwrap_or_else(|| self.history.clone());
-                    return Ok(Some((records, next)));
-                }
+            let asked = page_token.as_deref();
+            let next = page.next_page_token;
+
+            match history_step(asked, next, page.history_id, &self.history) {
+                HistoryStep::Next(token) => page_token = Some(token),
+                HistoryStep::Resume => break,
+                HistoryStep::Done(next) => return Ok(Some((records, next))),
             }
         }
 
@@ -379,13 +379,49 @@ fn party(value: &str) -> (Option<String>, Option<String>) {
     (name, mailbox.address.clone())
 }
 
+/// What a history listing does once a page is read.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum HistoryStep {
+    /// Read the page this token names.
+    Next(String),
+    /// Every page is read: the next round reads from this cursor.
+    Done(String),
+    /// The listing has no end: the watch resumes from now.
+    Resume,
+}
+
+/// What a history listing does once the page `asked` (none for the first)
+/// answered `next_page_token` and `history_id`, `cursor` being where the
+/// round started: a page token handed back twice lists without an end, a
+/// last page with no history id leaves the cursor where it was.
+fn history_step(
+    asked: Option<&str>,
+    next_page_token: Option<String>,
+    history_id: Option<String>,
+    cursor: &str,
+) -> HistoryStep {
+    match next_page_token {
+        Some(token) if asked != Some(token.as_str()) => HistoryStep::Next(token),
+        Some(_) => HistoryStep::Resume,
+        None => {
+            let next = history_id.filter(|id| !id.is_empty());
+            HistoryStep::Done(next.unwrap_or_else(|| cursor.to_owned()))
+        }
+    }
+}
+
 /// Resolves a label by name, case-insensitively, or by id.
 fn resolve_label(client: &mut GmailHost, name: &str) -> Result<String> {
     let listed = client.app.gmail_label_list(&mut client.session);
     let listed = listed.context("cannot list gmail labels")?;
 
-    listed
-        .labels
+    find_label(listed.labels, name)
+}
+
+/// The id of the label of `labels` named `name`, case-insensitively, or
+/// whose id it is, the mailbox not found otherwise.
+fn find_label(labels: Vec<GmailLabel>, name: &str) -> Result<String> {
+    labels
         .into_iter()
         .find(|label| label.id == name || label.name.eq_ignore_ascii_case(name))
         .map(|label| label.id)
@@ -425,10 +461,16 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 mod tests {
     use std::sync::Mutex;
 
-    use io_gmail::v1::rest::history::{GmailHistoryLabel, GmailHistoryMessage};
+    use anyhow::Error;
+    use io_gmail::v1::{
+        rest::history::{GmailHistoryLabel, GmailHistoryMessage},
+        send::GmailApiError,
+    };
     use secrecy::SecretString;
+    use serde_json::from_str;
 
     use crate::{
+        error::code,
         gmail::*,
         http_script::{self, OK},
     };
@@ -492,24 +534,27 @@ mod tests {
         assert!(seen[1].contains("startHistoryId=42"), "{seen:?}");
     }
 
+    /// A page token handed back twice lists without an end, which resumes
+    /// from now; a new one reads the next page; the last page leaves the
+    /// cursor at its history id, where the round started without one.
     #[test]
     fn a_history_listing_without_an_end_resumes_from_now() {
-        let page = r#"{"history":[],"nextPageToken":"P","historyId":"50"}"#;
-        let profile = r#"{"emailAddress":"alice@example.org","historyId":"60"}"#;
-        let (mut client, requests) = client(&[page, page, profile]);
+        let token = || Some(String::from("P"));
+        let id = || Some(String::from("50"));
 
-        let mut watched = watched();
-        let mut events = Vec::new();
-        watched
-            .round(&mut client, false, &mut |event, _| events.push(event))
-            .unwrap();
+        assert_eq!(
+            HistoryStep::Resume,
+            history_step(Some("P"), token(), id(), "1")
+        );
 
-        assert!(events.is_empty(), "got {events:?}");
-        assert_eq!("60", watched.history);
+        let next = history_step(None, token(), id(), "1");
+        assert_eq!(HistoryStep::Next(String::from("P")), next);
 
-        let seen = seen(&requests);
-        assert_eq!(3, seen.len(), "{seen:?}");
-        assert!(seen[2].contains("/profile"), "{seen:?}");
+        let done = history_step(Some("P"), None, id(), "1");
+        assert_eq!(HistoryStep::Done(String::from("50")), done);
+
+        let kept = history_step(Some("P"), None, Some(String::new()), "1");
+        assert_eq!(HistoryStep::Done(String::from("1")), kept);
     }
 
     fn message(id: &str, labels: &[&str]) -> GmailMessage {
@@ -595,7 +640,7 @@ mod tests {
 
     #[test]
     fn a_to_of_several_addresses_reads_as_its_first_and_names_decode() {
-        let message: GmailMessage = serde_json::from_str(
+        let message: GmailMessage = from_str(
             r#"{"id":"A","payload":{"headers":[
                 {"name":"Subject","value":"=?UTF-8?Q?R=C3=A9union?="},
                 {"name":"From","value":"=?ISO-8859-1?Q?Andr=E9?= <andre@example.org>"},
@@ -613,57 +658,56 @@ mod tests {
         assert_eq!(Some("jane@example.org"), summary.to_addr.as_deref());
     }
 
-    /// The failure a watch meets arming against a single answer.
-    fn refused(status: &'static str, body: &'static str) -> anyhow::Error {
-        let mut client = scripted(&[(status, body)]).0;
-        Watched::arm(&mut client, "work", None).err().unwrap()
+    /// The failure of a request Gmail answered `status` with `body`, as
+    /// io-gmail reads it.
+    fn refused(status: u16, body: &str) -> Error {
+        let err = GmailApiError::parse(status, body.as_bytes());
+        Error::new(GmailSendError::Api(Box::new(err)))
     }
 
     #[test]
     fn a_403_for_missing_scopes_is_permission_denied() {
         let err = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":403,"message":"Request had insufficient authentication scopes.","errors":[{"message":"Insufficient Permission","domain":"global","reason":"insufficientPermissions"}],"status":"PERMISSION_DENIED"}}"#,
         );
 
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&err),
-            "{err:#}"
-        );
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
     }
 
     #[test]
     fn a_429_or_a_403_naming_a_rate_limit_is_rate_limited() {
         let throttled = refused(
-            "429 Too Many Requests",
+            429,
             r#"{"error":{"code":429,"message":"Too many concurrent requests for user","errors":[{"message":"Too many concurrent requests for user","domain":"global","reason":"rateLimitExceeded"}],"status":"RESOURCE_EXHAUSTED"}}"#,
         );
         let limited = refused(
-            "403 Forbidden",
+            403,
             r#"{"error":{"code":403,"message":"User Rate Limit Exceeded","errors":[{"message":"User Rate Limit Exceeded","domain":"usageLimits","reason":"userRateLimitExceeded"}]}}"#,
         );
 
-        assert_eq!(
-            Some(ErrorCode::RateLimited),
-            crate::error::code(&throttled),
-            "{throttled:#}"
-        );
-        assert_eq!(
-            Some(ErrorCode::RateLimited),
-            crate::error::code(&limited),
-            "{limited:#}"
-        );
+        let coded = code(&throttled);
+        assert_eq!(Some(ErrorCode::RateLimited), coded, "{throttled:#}");
+        assert_eq!(Some(ErrorCode::RateLimited), code(&limited), "{limited:#}");
     }
 
     /// A label the account lists under no name nor id is the mailbox
-    /// not found.
+    /// not found; one listed is found by its name, whatever its case, or
+    /// by its id.
     #[test]
     fn a_label_the_account_lacks_is_mailbox_not_found() {
-        let mut client = client(&[r#"{"labels":[{"id":"Label_7","name":"Work"}]}"#]).0;
-        let err = resolve_label(&mut client, "Archive").unwrap_err();
+        let labels = || {
+            vec![GmailLabel {
+                id: String::from("Label_7"),
+                name: String::from("Work"),
+                ..Default::default()
+            }]
+        };
 
-        let code = crate::error::code(&err);
-        assert_eq!(Some(ErrorCode::MailboxNotFound), code, "{err:#}");
+        let err = find_label(labels(), "Archive").unwrap_err();
+        assert_eq!(Some(ErrorCode::MailboxNotFound), code(&err), "{err:#}");
+
+        assert_eq!("Label_7", find_label(labels(), "work").unwrap());
+        assert_eq!("Label_7", find_label(labels(), "Label_7").unwrap());
     }
 }
