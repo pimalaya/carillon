@@ -64,33 +64,19 @@ use crate::app::net::NET_TIMEOUT;
 #[cfg(not(feature = "notify"))]
 use crate::app::unbuilt as notify;
 
-#[cfg(all(network, feature = "imap"))]
 io_free::app! {
+    #[cfg(network)]
     net: crate::app::net;
     env: io_env_std;
     fs: io_fs_std;
     process: io_process_std;
     notify: crate::app::notify;
+    #[cfg(all(network, feature = "imap"))]
     time: crate::app::time;
+    #[cfg(all(network, feature = "imap"))]
     random: io_random_std;
+    #[cfg(all(network, feature = "imap"))]
     watch: crate::app::watch;
-}
-
-#[cfg(all(network, not(feature = "imap")))]
-io_free::app! {
-    net: crate::app::net;
-    env: io_env_std;
-    fs: io_fs_std;
-    process: io_process_std;
-    notify: crate::app::notify;
-}
-
-#[cfg(not(network))]
-io_free::app! {
-    env: io_env_std;
-    fs: io_fs_std;
-    process: io_process_std;
-    notify: crate::app::notify;
 }
 
 /// The view [`boot`] builds its apps from.
