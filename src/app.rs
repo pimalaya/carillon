@@ -70,7 +70,6 @@ io_free::app! {
     process: io_free_hosts::process::std;
     notify: crate::app::notify;
     time: crate::app::time;
-    tag: io_imap::tag;
     random: io_free_hosts::random;
     watch: crate::app::watch;
 }
