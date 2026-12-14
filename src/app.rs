@@ -55,7 +55,7 @@ use io_notify_dbus as notify;
 use io_notify_rust as notify;
 #[cfg(network)]
 use pimalaya_config::{
-    net::{ProxyConfig, TlsConfig, profile_view},
+    net::{ProxyConfig, TlsConfig, view::profile_view},
     secret::SecretResolver,
 };
 

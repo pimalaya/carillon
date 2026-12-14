@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - ALPN is offered under native-tls too, as `alpn` says.
 - Error texts read one level per message; codes and exit statuses are unchanged.
 - The TLS features forward to io-net-std alone, and only when a network backend is built, so a build without one builds no network host; `vendored` forwards to io-net-std, io-notify-dbus and io-pimdir.
+- A build without a network backend (`--no-default-features --features rustls-ring,maildir` or `pimdir`) reads the account's `tls` and `proxy` tables as any build does, where it loaded them unread: a malformed one (`tls.client.cert` without its `key`, an unknown key) is now refused there too.
 - The minimum Rust version is 1.92.
 
 ### Fixed

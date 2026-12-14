@@ -131,6 +131,27 @@ fn a_misspelt_backend_is_still_refused() {
     assert!(error.contains("unknown field `imapp`"), "{error}");
 }
 
+/// The account's `tls` and `proxy` tables are read by every build, one
+/// with no network backend included, a malformed one refused as a network
+/// build refuses it.
+#[test]
+fn a_malformed_tls_or_proxy_table_is_still_refused() {
+    let tables = [
+        ("tls.client.cert = \"/me.pem\"\n", "missing field `key`"),
+        ("tls.rustls.cypto = \"ring\"\n", "unknown field `cypto`"),
+        ("proxy.user = \"alice\"\n", "unknown field `user`"),
+    ];
+
+    for (table, expected) in tables {
+        let output = run(&format!("{IMAP}{table}"), &["account", "list"]);
+        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let error = json.to_string();
+
+        assert_eq!(output.status.code(), Some(1), "{json}");
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 /// A watch over every account loses the one whose backend is left out
 /// once, a `session-lost` event coded `backend-not-built`, never retries
 /// it, and goes on watching the others.

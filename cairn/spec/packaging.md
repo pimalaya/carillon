@@ -30,7 +30,7 @@ carillon SHALL run every coroutine of io-imap, io-jmap, io-webdav, io-msgraph, i
 - **THEN** it names no io- crate and no pimalaya- crate twice
 
 ### Requirement: The TLS provider is io-net-std's
-The `rustls-ring`, `rustls-aws` and `native-tls` features SHALL forward to io-net-std alone, weakly, no protocol library carrying a TLS feature, so a provider builds no network host in a build without a network backend, and `vendored` SHALL forward to io-net-std, io-notify-dbus and io-pimdir. A backend feature SHALL build alone with a provider, and `maildir` with none.
+The `rustls-ring`, `rustls-aws` and `native-tls` features SHALL forward to io-net-std alone, weakly, no protocol library carrying a TLS feature, so a provider builds no network host in a build without a network backend, and `vendored` SHALL forward to io-net-std, io-notify-dbus and io-pimdir. A backend feature SHALL build alone with a provider, and `maildir` with none. pimalaya-config SHALL come with its `net` feature, the `tls` and `proxy` tables, in every build, and with `net-std`, their projection onto io-net-std, only from the network backend features. The `features` job of .github/workflows/tests.yml SHALL fail when a build of the local backends with a TLS provider (`rustls-ring,maildir`, `rustls-ring,pimdir`, `rustls-ring,maildir,pimdir`) has io-net-std, io-http, io-socks, rustls or native-tls among its normal dependencies.
 
 #### Scenario: A Maildir build without TLS
 - **GIVEN** `cargo build --no-default-features --features maildir`

@@ -64,9 +64,10 @@ use jiff::civil::Time;
 #[cfg(network)]
 use pimalaya_cli::account::BackendCheckTls;
 #[cfg(network)]
-use pimalaya_config::net::{ProxyConfig, RustlsCryptoConfig, TlsConfig, TlsProviderConfig};
+use pimalaya_config::net::{RustlsCryptoConfig, TlsProviderConfig};
 use pimalaya_config::{
     command::{CommandConfig, Timeout},
+    net::{ProxyConfig, TlsConfig},
     notify::NotificationTemplate,
     toml::{LoadError, TomlConfig, load},
 };
@@ -184,25 +185,18 @@ pub struct AccountConfig {
     #[serde(default)]
     pub default: bool,
     /// Proxy every network backend of this account goes through, unless
-    /// its own block names one.
-    #[cfg(network)]
+    /// its own block names one. Read and unused by a build with no network
+    /// backend, which refuses what any other build refuses.
+    #[cfg_attr(not(network), allow(dead_code))]
     #[serde(default)]
     pub proxy: Option<ProxyConfig>,
-    /// Read and unused: this build has no network backend.
-    #[cfg(not(network))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub proxy: Option<de::IgnoredAny>,
     /// TLS every network backend of this account takes, field by field,
-    /// where its own `tls` table leaves one unset.
-    #[cfg(network)]
+    /// where its own `tls` table leaves one unset. Read and unused by a
+    /// build with no network backend, which refuses what any other build
+    /// refuses.
+    #[cfg_attr(not(network), allow(dead_code))]
     #[serde(default)]
     pub tls: Option<TlsConfig>,
-    /// Read and unused: this build has no network backend.
-    #[cfg(not(network))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub tls: Option<de::IgnoredAny>,
     #[cfg(feature = "imap")]
     #[serde(default)]
     pub imap: Option<imap::ImapConfig>,
