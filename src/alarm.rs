@@ -8,6 +8,15 @@
 //! A calendar backend reads the bodies of its members into an
 //! [`AlarmBook`], keyed by its own item id. A firing reached late fires
 //! within the grace window only.
+//!
+//! ## An item asking for too much
+//!
+//! Whoever can put an event in the calendar decides how much work its
+//! alarms are: an event every second, two thousand alarms on it, one
+//! repeating without end. An item is given [`STEPS`] to be read, then as
+//! many each time the firings are listed, in the steps ical-rs counts its
+//! work in: one asking for more is logged and dropped, its alarms alone
+//! lost.
 
 use std::{collections::BTreeMap, str};
 
@@ -15,9 +24,9 @@ use ical::{
     alarm::IcalAlarms,
     component::{IcalComponent, IcalComponentKind, IcalComponentName},
     prop::{IcalProp, IcalPropKind, IcalPropName},
-    recur::{IcalRecurDateTime, instant::IcalRecurTimeline, set::IcalRecurOverride},
+    recur::{IcalRecurDateTime, instant::IcalRecurInstant},
     tree::cst::IcalCst,
-    tz::IcalTz,
+    tz::{IcalTz, IcalTzTransitions},
     tzdb,
     value::IcalValue,
 };
@@ -30,6 +39,12 @@ pub const GRACE: i64 = 15 * 60;
 const DAY: i64 = 86_400;
 /// How many years past the current one the bundled zones are exact to.
 const ZONE_YEARS: i16 = 10;
+/// The steps an item may take to be read, then each time its firings are
+/// listed: some 50 ms at most.
+const STEPS: u64 = 1_000_000;
+/// The steps a firing takes past those of ical-rs, its hook weighed in: an
+/// item may fire every minute of the horizon, and twice that at most.
+const FIRING_STEPS: u64 = 128;
 
 /// One firing of one alarm, with what a hook says of it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,7 +157,7 @@ impl AlarmAction {
 pub struct AlarmBook {
     items: BTreeMap<String, AlarmItem>,
     /// The zone a floating time resolves in, `None` reading it as UTC.
-    floating: Option<IcalTz>,
+    floating: Option<IcalTzTransitions>,
     /// The year the bundled zones are exact to.
     through: i32,
 }
@@ -158,7 +173,8 @@ impl AlarmBook {
 
         let floating = TimeZone::system()
             .iana_name()
-            .and_then(|name| tzdb::zone(name, through));
+            .and_then(|name| tzdb::zone(name, through))
+            .map(IcalTzTransitions::of_zone);
 
         Self {
             items: BTreeMap::new(),
@@ -170,8 +186,9 @@ impl AlarmBook {
     /// Reads the body of the item at `key` again, keeping it only when it
     /// holds an alarm. `id` is what a hook names the item by.
     ///
-    /// A body that is not UTF-8 or not iCalendar is logged and forgotten,
-    /// never an error: one broken member must not stop the others.
+    /// A body that is not UTF-8 or not iCalendar, or that takes too many
+    /// steps to read, is logged and forgotten, never an error: one broken
+    /// member must not stop the others.
     pub fn read(&mut self, key: &str, id: &str, etag: Option<&str>, body: &[u8]) {
         self.items.remove(key);
 
@@ -193,23 +210,13 @@ impl AlarmBook {
         };
 
         let ical = cst.decode();
-        let components = &ical.components;
-        let zones = tzdb::zones(components, self.through);
+        let mut steps = STEPS;
 
-        let mut uids: Vec<&str> = Vec::new();
-
-        for component in components.iter().filter(|c| kind_of(c).is_some()) {
-            if let Some(uid) = text(component, IcalPropKind::Uid)
-                && !uids.contains(&uid)
-            {
-                uids.push(uid);
-            }
-        }
-
-        let series: Vec<AlarmSeries> = uids
-            .into_iter()
-            .filter_map(|uid| AlarmSeries::of_uid(components, uid, &zones))
-            .collect();
+        let Some(series) = AlarmSeries::of_components(&ical.components, self.through, &mut steps)
+        else {
+            warn!("calendar item {id} takes too much work, its alarms will not fire");
+            return;
+        };
 
         if series.is_empty() {
             return;
@@ -243,14 +250,24 @@ impl AlarmBook {
     /// fire left out: an alarm of a cancelled component or a completed
     /// task, one acknowledged at or after its trigger, and one neither
     /// `DISPLAY` nor `AUDIO`.
-    pub fn firings(&self, from: i64, until: i64) -> Vec<AlarmFiring> {
+    ///
+    /// An item taking too many steps is logged and forgotten until it is
+    /// read again.
+    pub fn firings(&mut self, from: i64, until: i64) -> Vec<AlarmFiring> {
         let mut firings = Vec::new();
 
-        for item in self.items.values() {
-            for series in &item.series {
-                series.firings(item, from, until, self.floating.as_ref(), &mut firings);
-            }
-        }
+        self.items.retain(|_, item| {
+            let mut steps = STEPS;
+
+            let Some(found) = item.firings(from, until, &mut self.floating, &mut steps) else {
+                let id = &item.id;
+                warn!("calendar item {id} takes too much work, its alarms will not fire");
+                return false;
+            };
+
+            firings.extend(found);
+            true
+        });
 
         firings.sort_by(|a, b| (a.trigger, &a.id).cmp(&(b.trigger, &b.id)));
         firings
@@ -265,20 +282,38 @@ struct AlarmItem {
     series: Vec<AlarmSeries>,
 }
 
+impl AlarmItem {
+    /// The firings of this item over `[from, until)` that fire, `None` when
+    /// they take more than `steps`.
+    fn firings(
+        &self,
+        from: i64,
+        until: i64,
+        floating: &mut Option<IcalTzTransitions>,
+        steps: &mut u64,
+    ) -> Option<Vec<AlarmFiring>> {
+        let mut firings = Vec::new();
+
+        for series in &self.series {
+            series.firings(self, from, until, floating, steps, &mut firings)?;
+        }
+
+        Some(firings)
+    }
+}
+
 /// The alarms of one `UID`, with what a hook says of them.
 struct AlarmSeries {
     uid: String,
     kind: AlarmKind,
     alarms: IcalAlarms,
-    timeline: IcalRecurTimeline,
-    /// The series, then every override, by identity.
-    holders: Vec<AlarmHolder>,
+    /// The components holding them, each by the identity of the override
+    /// it is, `None` for the series.
+    holders: BTreeMap<Option<IcalRecurDateTime>, AlarmHolder>,
 }
 
 /// A component holding alarms: the series, or one override.
 struct AlarmHolder {
-    /// The override's identity, `None` for the series.
-    over: Option<IcalRecurDateTime>,
     summary: Option<String>,
     /// Whether it is cancelled, or a completed task.
     dropped: bool,
@@ -286,31 +321,59 @@ struct AlarmHolder {
     due: bool,
 }
 
+impl AlarmHolder {
+    /// Reads what a hook says of a component of an item of `kind`.
+    fn of(component: &IcalComponent<'_>, kind: AlarmKind) -> Self {
+        let status = text(component, IcalPropKind::Status).unwrap_or_default();
+        let cancelled = status.eq_ignore_ascii_case("CANCELLED");
+        let completed = kind == AlarmKind::Task
+            && (status.eq_ignore_ascii_case("COMPLETED")
+                || prop(component, IcalPropKind::Completed).is_some());
+
+        Self {
+            summary: text(component, IcalPropKind::Summary).map(ToOwned::to_owned),
+            dropped: cancelled || completed,
+            due: kind == AlarmKind::Task && prop(component, IcalPropKind::Due).is_some(),
+        }
+    }
+}
+
 impl AlarmSeries {
-    /// Reads the alarms of one `UID`, `None` when none of its components
-    /// holds one.
-    fn of_uid(components: &[IcalComponent<'_>], uid: &str, zones: &[IcalTz]) -> Option<Self> {
-        let ours: Vec<&IcalComponent<'_>> = components
-            .iter()
-            .filter(|component| kind_of(component).is_some())
-            .filter(|component| text(component, IcalPropKind::Uid) == Some(uid))
-            .collect();
+    /// Reads every `UID` with a component holding an alarm, zones exact
+    /// through a year, `None` when that takes more than `steps`.
+    fn of_components(
+        components: &[IcalComponent<'_>],
+        through: i32,
+        steps: &mut u64,
+    ) -> Option<Vec<Self>> {
+        let zones = tzdb::zones_within(components, through, steps)?;
+        let mut uids: BTreeMap<&str, (AlarmKind, bool)> = BTreeMap::new();
 
-        let holds_alarm = ours.iter().any(|component| {
-            component.components.iter().any(|child| {
-                matches!(
-                    child.name,
-                    IcalComponentName::Kind(IcalComponentKind::VAlarm)
-                )
-            })
-        });
-
-        if !holds_alarm {
-            return None;
+        for component in components {
+            if let Some(kind) = kind_of(component)
+                && let Some(uid) = text(component, IcalPropKind::Uid)
+            {
+                let (_, alarm) = uids.entry(uid).or_insert((kind, false));
+                *alarm |= holds_alarm(component);
+            }
         }
 
-        let kind = ours.iter().find_map(|component| kind_of(component))?;
-        let alarms = IcalAlarms::of_uid(components, uid, zones);
+        uids.into_iter()
+            .filter(|(_, (_, alarm))| *alarm)
+            .map(|(uid, (kind, _))| Self::of_uid(components, uid, kind, &zones, steps))
+            .collect()
+    }
+
+    /// Reads the alarms of one `UID`, `None` when that takes more than
+    /// `steps`.
+    fn of_uid(
+        components: &[IcalComponent<'_>],
+        uid: &str,
+        kind: AlarmKind,
+        zones: &[IcalTz],
+        steps: &mut u64,
+    ) -> Option<Self> {
+        let alarms = IcalAlarms::of_uid_within(components, uid, zones, steps)?;
 
         for problem in alarms.problems() {
             debug!(
@@ -319,53 +382,34 @@ impl AlarmSeries {
             );
         }
 
-        let timeline = IcalRecurTimeline::of_uid(components, uid, zones);
-        let zone = timeline.set().zone.clone();
-
-        let holders = ours
-            .iter()
-            .filter_map(|component| {
-                let over = match prop(component, IcalPropKind::RecurrenceId) {
-                    None => None,
-                    Some(_) => Some(IcalRecurOverride::of_component(component, &zone, zones)?.id),
-                };
-
-                let status = text(component, IcalPropKind::Status).unwrap_or_default();
-                let cancelled = status.eq_ignore_ascii_case("CANCELLED");
-                let completed = kind == AlarmKind::Task
-                    && (status.eq_ignore_ascii_case("COMPLETED")
-                        || prop(component, IcalPropKind::Completed).is_some());
-
-                Some(AlarmHolder {
-                    over,
-                    summary: text(component, IcalPropKind::Summary).map(ToOwned::to_owned),
-                    dropped: cancelled || completed,
-                    due: kind == AlarmKind::Task && prop(component, IcalPropKind::Due).is_some(),
-                })
-            })
+        let holders = alarms
+            .holders()
+            .map(|(over, place)| (over, AlarmHolder::of(&components[place], kind)))
             .collect();
 
         Some(Self {
             uid: uid.to_owned(),
             kind,
             alarms,
-            timeline,
             holders,
         })
     }
 
-    /// Pushes the firings of this series over `[from, until)` that fire.
+    /// Pushes the firings of this series over `[from, until)` that fire,
+    /// `None` when that takes more than `steps`.
     fn firings(
         &self,
         item: &AlarmItem,
         from: i64,
         until: i64,
-        floating: Option<&IcalTz>,
+        floating: &mut Option<IcalTzTransitions>,
+        steps: &mut u64,
         firings: &mut Vec<AlarmFiring>,
-    ) {
-        let series = self.holders.iter().find(|holder| holder.over.is_none());
+    ) -> Option<()> {
+        let series = self.holders.get(&None);
+        let zone = floating.as_ref().map(IcalTzTransitions::zone);
 
-        for firing in self.alarms.firings(from, until, floating) {
+        for (firing, occurrence) in self.alarms.firings_within(from, until, zone, steps)? {
             let Some(action) = firing.action.as_deref().and_then(AlarmAction::parse) else {
                 trace!(
                     "skip firing of {} with action {:?}",
@@ -379,26 +423,36 @@ impl AlarmSeries {
                 continue;
             }
 
-            let holder = self
-                .holders
-                .iter()
-                .find(|holder| holder.over == firing.over)
-                .or(series);
+            let holder = self.holders.get(&firing.over);
 
             if holder.is_some_and(|holder| holder.dropped) || series.is_some_and(|s| s.dropped) {
                 trace!("skip firing of {} cancelled or completed", self.uid);
                 continue;
             }
 
+            let occurrence = match occurrence {
+                Some(occurrence) => Some(occurrence),
+                None => self.around(firing.instant, steps)?,
+            };
+
             let due = holder.is_some_and(|holder| holder.due);
-            let at = self.at(firing.occurrence, firing.instant, due, floating);
+            let at = occurrence.map(|occurrence| start_of(&occurrence, due, floating));
+
+            let summary = holder.and_then(|holder| holder.summary.as_ref());
+            let texts = [Some(&item.id), item.etag.as_ref(), Some(&self.uid), summary];
+            let texts: usize = texts.into_iter().flatten().map(String::len).sum();
+            *steps = steps.saturating_sub(FIRING_STEPS + texts as u64 / 16);
+
+            if *steps == 0 {
+                return None;
+            }
 
             firings.push(AlarmFiring {
                 id: item.id.clone(),
                 etag: item.etag.clone(),
                 uid: self.uid.clone(),
                 kind: self.kind,
-                summary: holder.and_then(|holder| holder.summary.clone()),
+                summary: summary.cloned(),
                 alarm: firing.alarm,
                 alarm_uid: firing.uid,
                 over: firing.over.map(civil),
@@ -409,41 +463,49 @@ impl AlarmSeries {
                 at,
             });
         }
+
+        Some(())
     }
 
-    /// When the occurrence a firing belongs to starts, or is due, looked
-    /// up from a week before the firing to a little over a year after it.
-    ///
-    /// A firing of no occurrence, a single item or an absolute trigger,
-    /// takes the first occurrence of that span.
-    fn at(
-        &self,
-        occurrence: Option<IcalRecurDateTime>,
-        instant: i64,
-        due: bool,
-        floating: Option<&IcalTz>,
-    ) -> Option<i64> {
-        let mut instances = self.timeline.expand(instant - 7 * DAY, instant + 400 * DAY);
+    /// The occurrence told of a firing counted from none, which an absolute
+    /// trigger's is: the first from a week before it to a little over a
+    /// year after it, the outer `None` when finding it takes more than
+    /// `steps`.
+    fn around(&self, instant: i64, steps: &mut u64) -> Option<Option<IcalRecurInstant>> {
+        let (from, until) = (instant - 7 * DAY, instant + 400 * DAY);
+        self.alarms.timeline().first_within(from, until, steps)
+    }
+}
 
-        let instance = match occurrence {
-            Some(id) => instances.find(|instance| instance.id == id)?,
-            None => instances.next()?,
-        };
+/// When an occurrence starts, or is due, a floating time, which ical-rs
+/// reads as if on UTC, read in its zone.
+fn start_of(
+    occurrence: &IcalRecurInstant,
+    due: bool,
+    floating: &mut Option<IcalTzTransitions>,
+) -> i64 {
+    let at = match due {
+        true => occurrence.end,
+        false => occurrence.start,
+    };
 
-        let at = match due {
-            true => instance.end,
-            false => instance.start,
-        };
-
-        // NOTE: the timeline reads a floating time as if on UTC.
-        match (instance.floating, floating) {
-            (true, Some(zone)) => {
-                let local = IcalRecurDateTime::from_seconds(at);
-                Some(zone.resolve(local).literal_instant(local))
-            }
-            _ => Some(at),
+    match floating {
+        Some(zone) if occurrence.floating => {
+            let local = IcalRecurDateTime::from_seconds(at);
+            zone.resolve(local).literal_instant(local)
         }
+        _ => at,
     }
+}
+
+/// Whether a component holds a `VALARM`.
+fn holds_alarm(component: &IcalComponent<'_>) -> bool {
+    component.components.iter().any(|child| {
+        matches!(
+            child.name,
+            IcalComponentName::Kind(IcalComponentKind::VAlarm)
+        )
+    })
 }
 
 /// The kind of item a component is, `None` for one holding no alarm
@@ -556,17 +618,17 @@ mod tests {
 
     #[test]
     fn a_firing_fires_at_its_trigger() {
-        let book = firing(book(&[(
+        let mut book = firing(book(&[(
             "a",
             &event("standup", "090000", "", &[("DISPLAY", "-PT15M")]),
         )]));
         let mut queue = FiringQueue::new(at("08:00:00"));
 
-        let pass = queue.pass(&book, true, at("08:00:00"));
+        let pass = queue.pass(&mut book, true, at("08:00:00"));
         assert!(pass.due.is_empty());
         assert_eq!(at("08:45:00"), pass.wake);
 
-        let pass = queue.pass(&book, false, at("08:45:00"));
+        let pass = queue.pass(&mut book, false, at("08:45:00"));
         let [firing] = pass.due.as_slice() else {
             panic!("one firing expected, got {:?}", pass.due);
         };
@@ -603,7 +665,7 @@ mod tests {
             ),
             todo,
         ] {
-            let book = book(&[("x", &body)]);
+            let mut book = book(&[("x", &body)]);
             assert!(
                 book.firings(at("00:00:00"), at("23:00:00")).is_empty(),
                 "{body}"
@@ -613,13 +675,13 @@ mod tests {
 
     #[test]
     fn a_restart_fires_nothing_before_its_start() {
-        let book = firing(book(&[(
+        let mut book = firing(book(&[(
             "a",
             &event("standup", "090000", "", &[("DISPLAY", "-PT15M")]),
         )]));
         let mut queue = FiringQueue::new(at("08:50:00"));
 
-        let pass = queue.pass(&book, true, at("08:50:00"));
+        let pass = queue.pass(&mut book, true, at("08:50:00"));
 
         assert!(pass.due.is_empty());
         assert!(pass.late.is_empty());
@@ -630,31 +692,31 @@ mod tests {
         let body = calendar(
             "BEGIN:VEVENT\r\nUID:far\r\nDTSTAMP:20261101T000000Z\r\nDTSTART:20261108T090000Z\r\nDURATION:PT30M\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\n",
         );
-        let book = firing(book(&[("far", &body)]));
+        let mut book = firing(book(&[("far", &body)]));
         let mut queue = FiringQueue::new(at("08:00:00"));
 
-        let first = queue.pass(&book, true, at("08:00:00"));
+        let first = queue.pass(&mut book, true, at("08:00:00"));
         assert!(first.due.is_empty());
 
         // NOTE: two days on, the half-horizon rebuild reaches it.
-        queue.pass(&book, false, at("08:00:00") + 2 * DAY);
+        queue.pass(&mut book, false, at("08:00:00") + 2 * DAY);
 
-        let reached = queue.pass(&book, false, at("08:45:00") + 3 * DAY);
+        let reached = queue.pass(&mut book, false, at("08:45:00") + 3 * DAY);
         assert_eq!(vec!["far"], uids(&reached.due));
     }
 
     #[test]
     fn a_late_firing_fires_within_the_grace_window_only() {
-        let book = firing(book(&[
+        let mut book = firing(book(&[
             ("a", &event("near", "090000", "", &[("DISPLAY", "-PT15M")])),
             ("b", &event("early", "021000", "", &[("DISPLAY", "-PT10M")])),
         ]));
 
         let mut queue = FiringQueue::new(at("00:00:00"));
-        queue.pass(&book, true, at("00:00:00"));
+        queue.pass(&mut book, true, at("00:00:00"));
 
         // NOTE: asleep from 01:00 to 08:55, the queue built before.
-        let pass = queue.pass(&book, false, at("08:55:00"));
+        let pass = queue.pass(&mut book, false, at("08:55:00"));
 
         assert_eq!(vec!["near"], uids(&pass.due));
         assert_eq!(vec!["early"], uids(&pass.late));
@@ -662,15 +724,15 @@ mod tests {
 
     #[test]
     fn a_firing_never_fires_twice() {
-        let book = firing(book(&[(
+        let mut book = firing(book(&[(
             "a",
             &event("standup", "090000", "", &[("DISPLAY", "-PT15M")]),
         )]));
         let mut queue = FiringQueue::new(at("08:00:00"));
 
-        queue.pass(&book, true, at("08:00:00"));
-        assert_eq!(1, queue.pass(&book, false, at("08:45:00")).due.len());
-        assert!(queue.pass(&book, true, at("08:46:00")).due.is_empty());
+        queue.pass(&mut book, true, at("08:00:00"));
+        assert_eq!(1, queue.pass(&mut book, false, at("08:45:00")).due.len());
+        assert!(queue.pass(&mut book, true, at("08:46:00")).due.is_empty());
     }
 
     /// A store synced anew numbers its items again: the same body read
@@ -680,12 +742,12 @@ mod tests {
         let body = event("standup", "090000", "", &[("DISPLAY", "-PT15M")]);
         let mut queue = FiringQueue::new(at("08:00:00"));
 
-        let one = firing(book(&[("1", &body)]));
-        queue.pass(&one, true, at("08:00:00"));
-        assert_eq!(1, queue.pass(&one, false, at("08:45:00")).due.len());
+        let mut one = firing(book(&[("1", &body)]));
+        queue.pass(&mut one, true, at("08:00:00"));
+        assert_eq!(1, queue.pass(&mut one, false, at("08:45:00")).due.len());
 
-        let two = firing(book(&[("2", &body)]));
-        let pass = queue.pass(&two, true, at("08:46:00"));
+        let mut two = firing(book(&[("2", &body)]));
+        let pass = queue.pass(&mut two, true, at("08:46:00"));
         assert!(pass.due.is_empty(), "{:?}", pass.due);
     }
 
@@ -696,21 +758,21 @@ mod tests {
             &event("standup", "090000", "", &[("DISPLAY", "-PT15M")]),
         )]));
         let mut queue = FiringQueue::new(at("08:00:00"));
-        queue.pass(&book, true, at("08:00:00"));
+        queue.pass(&mut book, true, at("08:00:00"));
 
         let moved = event("standup", "100000", "", &[("DISPLAY", "-PT15M")]);
         book.alarms.read("a", "a", None, moved.as_bytes());
-        queue.pass(&book, true, at("08:01:00"));
+        queue.pass(&mut book, true, at("08:01:00"));
 
-        assert!(queue.pass(&book, false, at("08:45:00")).due.is_empty());
-        assert_eq!(1, queue.pass(&book, false, at("09:45:00")).due.len());
+        assert!(queue.pass(&mut book, false, at("08:45:00")).due.is_empty());
+        assert_eq!(1, queue.pass(&mut book, false, at("09:45:00")).due.len());
 
         let added = event("other", "110000", "", &[("AUDIO", "-PT15M")]);
         book.alarms.read("b", "b", None, added.as_bytes());
         book.alarms.forget("b");
-        queue.pass(&book, true, at("09:46:00"));
+        queue.pass(&mut book, true, at("09:46:00"));
 
-        assert!(queue.pass(&book, false, at("10:45:00")).due.is_empty());
+        assert!(queue.pass(&mut book, false, at("10:45:00")).due.is_empty());
     }
 
     #[test]
@@ -736,5 +798,99 @@ mod tests {
         let book = book(&[("a", &format!("\n      {body}    "))]);
 
         assert_eq!(1, book.len());
+    }
+
+    /// Whoever can put an event in the calendar must not silence the others.
+    #[test]
+    fn an_item_asking_for_too_much_silences_no_other() {
+        let dentist = event("dentist", "090000", "", &[("DISPLAY", "-PT15M")]);
+        let secondly = "RRULE:FREQ=SECONDLY\r\n";
+        let minutely = "RRULE:FREQ=MINUTELY\r\n";
+        let removed = "RRULE:FREQ=DAILY\r\nEXRULE:FREQ=SECONDLY\r\n";
+        let nagging = ("DISPLAY", "-PT5M\r\nREPEAT:4294967295\r\nDURATION:PT1S");
+        let absolute = (
+            "DISPLAY",
+            "20261105T080000Z\r\nREPEAT:1000\r\nDURATION:PT1S",
+        );
+        let soon = ("DISPLAY", "-PT5M");
+
+        for body in [
+            event("plain", "000000", secondly, &[soon]),
+            event("long", "000000", minutely, &[soon]).replace("PT30M", "P3650000D"),
+            event("removed", "000000", removed, &[soon]),
+            event("nagging", "000000", minutely, &[nagging; 20]),
+            event("far", "000000", minutely, &[("DISPLAY", "-P36500D")]),
+            event("many", "000000", minutely, &[("DISPLAY", "-P399D"); 2_000]),
+            event("absolute", "000000", minutely, &[absolute; 20])
+                .replace("TRIGGER:", "TRIGGER;VALUE=DATE-TIME:"),
+        ] {
+            let mut book = book(&[("a", &body), ("b", &dentist)]);
+            let firings = book.firings(at("00:00:00"), at("23:00:00"));
+            let told = firings.iter().find(|firing| firing.uid == "dentist");
+
+            assert_eq!(Some(at("08:45:00")), told.map(|firing| firing.trigger));
+        }
+    }
+
+    #[test]
+    fn an_item_asking_for_too_much_is_forgotten_until_it_changes() {
+        let alarms = [("DISPLAY", "-PT5M")];
+        let costly = event("standup", "090000", "RRULE:FREQ=SECONDLY\r\n", &alarms);
+        let mut book = book(&[("a", &costly)]);
+        assert_eq!(1, book.len());
+
+        let fired = |book: &mut AlarmBook| book.firings(at("00:00:00"), at("23:00:00")).len();
+        assert_eq!(0, fired(&mut book));
+        assert_eq!(0, book.len());
+
+        book.read(
+            "a",
+            "a",
+            None,
+            event("standup", "090000", "", &alarms).as_bytes(),
+        );
+        assert_eq!(1, fired(&mut book));
+    }
+
+    #[test]
+    fn an_event_every_minute_fires_every_time() {
+        let every = "RRULE:FREQ=MINUTELY\r\n";
+        let mut book = book(&[("a", &event("tea", "000000", every, &[("AUDIO", "PT0S")]))]);
+        let from = at("00:00:00");
+
+        assert_eq!(2_880, book.firings(from, from + 2 * DAY).len());
+    }
+
+    #[test]
+    fn a_lone_event_fires_however_far_its_alarm() {
+        let start = at("09:00:00");
+        let trigger = start - 500 * DAY;
+        let mut book = book(&[("a", &event("trip", "090000", "", &[("DISPLAY", "-P500D")]))]);
+
+        let firings = book.firings(trigger, trigger + DAY);
+        let told: Vec<_> = firings.iter().map(|f| (f.trigger, f.at)).collect();
+        assert_eq!(vec![(trigger, Some(start))], told);
+    }
+
+    #[test]
+    fn of_two_revisions_of_an_occurrence_the_last_is_told() {
+        let over = |sequence: u8, summary: &str| {
+            format!(
+                "BEGIN:VEVENT\r\nUID:standup\r\nDTSTAMP:20261101T000000Z\r\nSEQUENCE:{sequence}\r\nRECURRENCE-ID:20261105T090000Z\r\nDTSTART:20261105T100000Z\r\nSUMMARY:{summary}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\n"
+            )
+        };
+        let series = event("standup", "090000", "RRULE:FREQ=WEEKLY\r\n", &[]);
+        let body = series.replace(
+            "END:VCALENDAR",
+            &format!("{}{}END:VCALENDAR", over(1, "First"), over(2, "Second")),
+        );
+        let mut book = book(&[("a", &body)]);
+
+        let firings = book.firings(at("00:00:00"), at("23:00:00"));
+        let told: Vec<_> = firings
+            .iter()
+            .map(|firing| (firing.trigger, firing.summary.as_deref()))
+            .collect();
+        assert_eq!(vec![(at("09:45:00"), Some("Second"))], told);
     }
 }

@@ -152,8 +152,9 @@ impl FiringBook {
     }
 
     /// Every firing over `[from, until)` still firing at `now`, in time
-    /// order, those that never fire left out.
-    fn firings(&self, from: i64, now: i64, until: i64) -> Vec<Firing> {
+    /// order, those that never fire left out, and the items whose alarms
+    /// take too long forgotten ([`AlarmBook::firings`]).
+    fn firings(&mut self, from: i64, now: i64, until: i64) -> Vec<Firing> {
         let mut firings: Vec<Firing> = Vec::new();
 
         #[cfg(alarm)]
@@ -221,7 +222,7 @@ impl FiringQueue {
     /// and the longest late rule before now, so a late change, or a
     /// suspend longer than the horizon, still brings a firing its rule
     /// lets fire.
-    pub fn pass(&mut self, book: &FiringBook, moved: bool, now: i64) -> FiringPass {
+    pub fn pass(&mut self, book: &mut FiringBook, moved: bool, now: i64) -> FiringPass {
         let mut pass = FiringPass::default();
         self.sort_due(now, &mut pass);
 
@@ -302,7 +303,7 @@ impl FiringShared {
     /// The item and the trigger of every firing over `[from, until)`.
     #[cfg(test)]
     pub fn triggers(&self, from: i64, until: i64) -> Vec<(String, i64)> {
-        let book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut book = self.book.lock().unwrap_or_else(PoisonError::into_inner);
 
         book.firings(from, from, until)
             .into_iter()
@@ -330,8 +331,8 @@ pub fn run(
     while !shutdown.load(Ordering::SeqCst) {
         let at = now();
         let pass = {
-            let book = shared.book.lock().unwrap_or_else(PoisonError::into_inner);
-            queue.pass(&book, moved, at)
+            let mut book = shared.book.lock().unwrap_or_else(PoisonError::into_inner);
+            queue.pass(&mut book, moved, at)
         };
 
         for firing in &pass.late {
@@ -430,11 +431,11 @@ mod tests {
     #[cfg(birthday)]
     #[test]
     fn a_date_asleep_over_its_time_fires_on_waking_the_same_day() {
-        let book = birthday(0);
+        let mut book = birthday(0);
         let mut queue = FiringQueue::new(at("2026-11-27T08:00:00+01:00"));
-        queue.pass(&book, true, at("2026-11-27T08:00:00+01:00"));
+        queue.pass(&mut book, true, at("2026-11-27T08:00:00+01:00"));
 
-        let pass = queue.pass(&book, false, at("2026-11-27T11:00:00+01:00"));
+        let pass = queue.pass(&mut book, false, at("2026-11-27T11:00:00+01:00"));
 
         assert_eq!(vec![0], late(&pass.due, "2026-11-27"));
         assert!(pass.late.is_empty());
@@ -445,11 +446,11 @@ mod tests {
     #[test]
     fn a_date_asleep_over_its_day_fires_within_its_late_days_only() {
         for (late_days, fired) in [(2, vec![1]), (0, vec![])] {
-            let book = birthday(late_days);
+            let mut book = birthday(late_days);
             let mut queue = FiringQueue::new(at("2026-11-26T21:00:00+01:00"));
-            queue.pass(&book, true, at("2026-11-26T21:00:00+01:00"));
+            queue.pass(&mut book, true, at("2026-11-26T21:00:00+01:00"));
 
-            let pass = queue.pass(&book, false, at("2026-11-28T08:00:00+01:00"));
+            let pass = queue.pass(&mut book, false, at("2026-11-28T08:00:00+01:00"));
 
             assert_eq!(fired, late(&pass.due, "2026-11-28"), "{late_days}");
             assert_eq!(fired.is_empty(), pass.late.len() == 1, "{late_days}");
@@ -461,12 +462,12 @@ mod tests {
     #[cfg(birthday)]
     #[test]
     fn a_date_past_the_queue_built_before_a_long_suspend_fires_on_waking() {
-        let book = birthday(5);
+        let mut book = birthday(5);
         let mut queue = FiringQueue::new(at("2026-11-23T08:00:00+01:00"));
-        queue.pass(&book, true, at("2026-11-23T08:00:00+01:00"));
+        queue.pass(&mut book, true, at("2026-11-23T08:00:00+01:00"));
         assert_eq!(0, queue.queue.len());
 
-        let pass = queue.pass(&book, false, at("2026-11-29T08:00:00+01:00"));
+        let pass = queue.pass(&mut book, false, at("2026-11-29T08:00:00+01:00"));
 
         assert_eq!(vec![2], late(&pass.due, "2026-11-29"));
     }
@@ -474,19 +475,19 @@ mod tests {
     #[cfg(birthday)]
     #[test]
     fn a_restart_fires_no_date_before_its_start_and_none_twice() {
-        let book = birthday(2);
+        let mut book = birthday(2);
         let mut queue = FiringQueue::new(at("2026-11-27T10:00:00+01:00"));
-        let pass = queue.pass(&book, true, at("2026-11-27T10:00:00+01:00"));
+        let pass = queue.pass(&mut book, true, at("2026-11-27T10:00:00+01:00"));
 
         assert!(pass.due.is_empty(), "{:?}", pass.due);
         assert!(pass.late.is_empty(), "{:?}", pass.late);
 
         let mut queue = FiringQueue::new(at("2026-11-27T08:00:00+01:00"));
-        queue.pass(&book, true, at("2026-11-27T08:00:00+01:00"));
-        let fired = queue.pass(&book, false, at("2026-11-27T09:00:00+01:00"));
+        queue.pass(&mut book, true, at("2026-11-27T08:00:00+01:00"));
+        let fired = queue.pass(&mut book, false, at("2026-11-27T09:00:00+01:00"));
         assert_eq!(1, fired.due.len());
 
-        let again = queue.pass(&book, true, at("2026-11-27T09:30:00+01:00"));
+        let again = queue.pass(&mut book, true, at("2026-11-27T09:30:00+01:00"));
         assert!(again.due.is_empty(), "{:?}", again.due);
     }
 

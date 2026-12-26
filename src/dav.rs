@@ -2177,7 +2177,7 @@ mod tests {
             etag: Some(etag.to_owned()),
             data: alarmed(start).into_bytes(),
         };
-        let day = |book: &AlarmBook| -> Vec<(String, i64)> {
+        let day = |book: &mut AlarmBook| -> Vec<(String, i64)> {
             let firings = book.firings(at("00:00:00"), at("23:00:00"));
             firings
                 .into_iter()
@@ -2188,13 +2188,13 @@ mod tests {
 
         let read = [(name.clone(), href, false)];
         refreshed_alarms(&mut book, &read, &[entry("1", "090000")]);
-        assert_eq!(vec![(href.to_owned(), at("08:45:00"))], day(&book));
+        assert_eq!(vec![(href.to_owned(), at("08:45:00"))], day(&mut book));
 
         refreshed_alarms(&mut book, &read, &[entry("2", "100000")]);
-        assert_eq!(vec![(href.to_owned(), at("09:45:00"))], day(&book));
+        assert_eq!(vec![(href.to_owned(), at("09:45:00"))], day(&mut book));
 
         refreshed_alarms(&mut book, &[(name.clone(), href, true)], &[]);
-        assert_eq!(Vec::<(String, i64)>::new(), day(&book));
+        assert_eq!(Vec::<(String, i64)>::new(), day(&mut book));
     }
 
     #[cfg(feature = "caldav")]

@@ -29,9 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - An IMAP watch whose server never completes one of its commands (the DONE ending an IDLE, an EXAMINE, a UID FETCH) fails after 60 seconds of silence and is reopened, resuming from what it knew, where it held the account until carillon was restarted.
 - An IMAP watch on a mailbox never written (`HIGHESTMODSEQ 0`) or without modification sequences (`NOMODSEQ`) no longer fails under QRESYNC: it re-reads the mailbox until the server names a resync point (io-imap 3fe6063).
 - Fixed the hooks of an IMAP mailbox named by a role (`imap.mailbox = "sent"` where the server names it `Envoyés`) firing with an empty sender and subject: the envelope is read in the mailbox the watch resolved.
+- Fixed `$at` being empty for an alarm more than 400 days before its event.
+- Fixed an event stated twice in one calendar object firing the alarms of its former revision, and a series ending inside an hour or a minute missing its last alarms (ical-rs).
 
 ### Security
 
+- An event whose alarms ask for endless work, such as one recurring every second or an alarm repeating four billion times, no longer holds the watch for ever, every other alarm lost and Ctrl+C unheard: it loses its own alarms, a warning naming it. Anybody able to put an event in a watched calendar could do so.
 - An `https://` proxy URL is refused: TLS to the proxy is not supported, and taking it as plain HTTP sent its credentials in clear.
 - The first proxy variable set in the environment is the only one read, and an invalid one fails the connection instead of being skipped for the next one or a direct connection.
 - Proxy credentials are percent-decoded, and refused when they could never authenticate. A proxy URL naming its scheme's default port reaches that port.
