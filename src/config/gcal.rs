@@ -3,14 +3,13 @@
 //! The `gcal` block: its token, the calendar, the poll and the hooks.
 
 use anyhow::Result;
+use pimalaya_config::net::{ProxyConfig, TlsConfig};
 use serde::Deserialize;
 
 use crate::{
     config::{
         Hook, ItemHook,
         api::{ApiWatchConfig, BearerAuthConfig},
-        proxy::ProxyConfig,
-        tls::TlsConfig,
     },
     event::{WatchDomain, WatchEvent},
     hook::{self, HookCollection, Vocabulary},

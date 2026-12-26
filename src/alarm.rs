@@ -18,6 +18,7 @@ use ical::{
     recur::{IcalRecurDateTime, instant::IcalRecurTimeline, set::IcalRecurOverride},
     tree::cst::IcalCst,
     tz::IcalTz,
+    tzdb,
     value::IcalValue,
 };
 use jiff::{Timestamp, tz::TimeZone};
@@ -157,7 +158,7 @@ impl AlarmBook {
 
         let floating = TimeZone::system()
             .iana_name()
-            .and_then(|name| ical::tzdb::zone(name, through));
+            .and_then(|name| tzdb::zone(name, through));
 
         Self {
             items: BTreeMap::new(),
@@ -193,7 +194,7 @@ impl AlarmBook {
 
         let ical = cst.decode();
         let components = &ical.components;
-        let zones = ical::tzdb::zones(components, self.through);
+        let zones = tzdb::zones(components, self.through);
 
         let mut uids: Vec<&str> = Vec::new();
 
@@ -536,11 +537,20 @@ mod tests {
         firing
     }
 
+    /// The alarm `firing` is, `None` for another kind.
+    fn alarm(firing: &Firing) -> Option<&AlarmFiring> {
+        match firing {
+            Firing::Alarm(firing) => Some(firing),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        }
+    }
+
     /// The `UID` of each alarm firing.
     fn uids(firings: &[Firing]) -> Vec<&str> {
         firings
             .iter()
-            .filter_map(|firing| Some(firing.alarm()?.uid.as_str()))
+            .filter_map(|firing| Some(alarm(firing)?.uid.as_str()))
             .collect()
     }
 
@@ -560,7 +570,7 @@ mod tests {
         let [firing] = pass.due.as_slice() else {
             panic!("one firing expected, got {:?}", pass.due);
         };
-        let firing = firing.alarm().unwrap();
+        let firing = alarm(firing).unwrap();
 
         assert_eq!("standup", firing.uid);
         assert_eq!(Some("Standup"), firing.summary.as_deref());
@@ -623,12 +633,14 @@ mod tests {
         let book = firing(book(&[("far", &body)]));
         let mut queue = FiringQueue::new(at("08:00:00"));
 
-        queue.pass(&book, true, at("08:00:00"));
-        assert_eq!(0, queue.len());
+        let first = queue.pass(&book, true, at("08:00:00"));
+        assert!(first.due.is_empty());
 
         // NOTE: two days on, the half-horizon rebuild reaches it.
         queue.pass(&book, false, at("08:00:00") + 2 * DAY);
-        assert_eq!(1, queue.len());
+
+        let reached = queue.pass(&book, false, at("08:45:00") + 3 * DAY);
+        assert_eq!(vec!["far"], uids(&reached.due));
     }
 
     #[test]

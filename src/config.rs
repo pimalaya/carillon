@@ -46,10 +46,6 @@ pub mod maildir;
 pub mod msgraph;
 #[cfg(feature = "pimdir")]
 pub mod pimdir;
-#[cfg(network)]
-pub mod proxy;
-#[cfg(network)]
-pub mod tls;
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -60,12 +56,20 @@ use std::{
 #[cfg(any(dav, feature = "jmap"))]
 use anyhow::bail;
 use anyhow::{Context, Result};
+use io_free::run::Run;
+use io_fs::path::FsPath;
+use io_fs_std::fs_path_from_std;
 #[cfg(birthday)]
 use jiff::civil::Time;
+#[cfg(network)]
+use pimalaya_cli::account::BackendCheckTls;
+#[cfg(network)]
+use pimalaya_config::net::{RustlsCryptoConfig, TlsProviderConfig};
 use pimalaya_config::{
     command::{CommandConfig, Timeout},
+    net::{ProxyConfig, TlsConfig},
     notify::NotificationTemplate,
-    toml::TomlConfig,
+    toml::{LoadError, TomlConfig, load},
 };
 use serde::Deserialize;
 #[cfg(not(all(
@@ -81,11 +85,12 @@ use serde::Deserialize;
     feature = "pimdir"
 )))]
 use serde::de;
-#[cfg(birthday)]
+#[cfg(any(birthday, not(feature = "notify")))]
 use serde::{Deserializer, de::Error as _};
 #[cfg(any(dav, feature = "jmap"))]
 use url::{ParseError, Url};
 
+use crate::app;
 #[cfg(birthday)]
 use crate::birthday::BirthdayRule;
 
@@ -119,14 +124,25 @@ impl TomlConfig for Config {
 }
 
 impl Config {
-    /// Loads the config from `config_paths`.
+    /// Loads the config from `config_paths`, every default location that
+    /// exists when none is given, on an app of its own. A path is read as
+    /// the platform spells it, one that is not UTF-8 included.
     ///
-    /// No configuration fails with pimalaya-config's `ConfigMissingError`,
-    /// naming the path looked at, the first `-c` path or else the default
-    /// one, and the documented sample: carillon writes none, an account
-    /// being written by hand.
+    /// No configuration fails with pimalaya-config's `ConfigMissingError`
+    /// alone, naming the path looked at, the first `-c` path or else the
+    /// default one, and the documented sample: carillon writes none, an
+    /// account being written by hand.
     pub fn load(config_paths: &[PathBuf]) -> Result<Config> {
-        let config = <Config as TomlConfig>::load(config_paths)?;
+        let paths: Vec<FsPath> = config_paths
+            .iter()
+            .map(|path| fs_path_from_std(path))
+            .collect();
+
+        let config: Config = match app::boot().run(|io| load(io, &paths)) {
+            Ok(config) => config,
+            Err(LoadError::Missing(missing)) => return Err(missing.into()),
+            Err(err) => return Err(err.into()),
+        };
 
         #[cfg(network)]
         let config = config.with_inherited_network();
@@ -169,25 +185,18 @@ pub struct AccountConfig {
     #[serde(default)]
     pub default: bool,
     /// Proxy every network backend of this account goes through, unless
-    /// its own block names one.
-    #[cfg(network)]
+    /// its own block names one. Read and unused by a build with no network
+    /// backend, which refuses what any other build refuses.
+    #[cfg_attr(not(network), allow(dead_code))]
     #[serde(default)]
-    pub proxy: Option<proxy::ProxyConfig>,
-    /// Read and unused: this build has no network backend.
-    #[cfg(not(network))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub proxy: Option<de::IgnoredAny>,
+    pub proxy: Option<ProxyConfig>,
     /// TLS every network backend of this account takes, field by field,
-    /// where its own `tls` table leaves one unset.
-    #[cfg(network)]
+    /// where its own `tls` table leaves one unset. Read and unused by a
+    /// build with no network backend, which refuses what any other build
+    /// refuses.
+    #[cfg_attr(not(network), allow(dead_code))]
     #[serde(default)]
-    pub tls: Option<tls::TlsConfig>,
-    /// Read and unused: this build has no network backend.
-    #[cfg(not(network))]
-    #[serde(default)]
-    #[allow(dead_code)]
-    pub tls: Option<de::IgnoredAny>,
+    pub tls: Option<TlsConfig>,
     #[cfg(feature = "imap")]
     #[serde(default)]
     pub imap: Option<imap::ImapConfig>,
@@ -444,6 +453,10 @@ pub enum Hook<'a> {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct ItemHook {
+    #[cfg_attr(
+        not(feature = "notify"),
+        serde(default, deserialize_with = "notify_unbuilt")
+    )]
     pub notify: Option<NotificationTemplate>,
     /// A shell line, or a program and its arguments, run with the
     /// variables in its environment.
@@ -464,6 +477,10 @@ pub struct ItemHook {
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct FlagHook {
+    #[cfg_attr(
+        not(feature = "notify"),
+        serde(default, deserialize_with = "notify_unbuilt")
+    )]
     pub notify: Option<NotificationTemplate>,
     /// A shell line, or a program and its arguments, run with the
     /// variables in its environment.
@@ -487,6 +504,10 @@ pub struct FlagHook {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct BirthdayHook {
+    #[cfg_attr(
+        not(feature = "notify"),
+        serde(default, deserialize_with = "notify_unbuilt")
+    )]
     pub notify: Option<NotificationTemplate>,
     /// A shell line, or a program and its arguments, run with the
     /// variables in its environment.
@@ -535,6 +556,37 @@ fn time_of_day<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Time, D::Er
     input
         .parse()
         .map_err(|_| D::Error::custom(format!("invalid time of day `{input}`, expected HH:MM")))
+}
+
+/// Refuses a notification, this build having no notify module to show it
+/// with.
+#[cfg(not(feature = "notify"))]
+fn notify_unbuilt<'de, D: Deserializer<'de>>(
+    _: D,
+) -> Result<Option<NotificationTemplate>, D::Error> {
+    Err(D::Error::custom("Missing `notify` cargo feature"))
+}
+
+/// A backend's `tls` table as `account check` names it, `null` where the
+/// build's default answers.
+#[cfg(network)]
+pub fn tls_check(tls: &TlsConfig) -> BackendCheckTls {
+    let provider = tls.provider.as_ref().map(|provider| match provider {
+        TlsProviderConfig::Rustls => "rustls",
+        TlsProviderConfig::NativeTls => "native-tls",
+    });
+
+    let crypto = tls.rustls.crypto.as_ref().map(|crypto| match crypto {
+        RustlsCryptoConfig::Aws => "aws",
+        RustlsCryptoConfig::Ring => "ring",
+    });
+
+    BackendCheckTls {
+        provider: provider.map(String::from),
+        crypto: crypto.map(String::from),
+        cert: tls.cert.as_ref().map(|cert| cert.display().to_string()),
+        client_cert: tls.client.as_ref().map(|c| c.cert.display().to_string()),
+    }
 }
 
 /// Parses `input` into a URL, a host that is not ASCII refused with the
@@ -589,19 +641,22 @@ impl PollWatchConfig {
 
 #[cfg(all(test, feature = "imap"))]
 mod tests {
-    use super::*;
+    use std::{fs, io::Write};
+
     use pimalaya_config::secret::{Secret, SecretResolver};
     use secrecy::SecretString;
+    use tempfile::{NamedTempFile, tempdir};
+    use toml::{Value, from_str};
+
+    use crate::config::*;
+    #[cfg(all(feature = "caldav", feature = "jmap"))]
+    use crate::jmap::parse_server;
 
     #[cfg(api)]
     use crate::config::api::ApiWatchConfig;
     #[cfg(dav)]
     use crate::config::dav::DavAuthConfig;
-    use crate::config::{
-        imap::{ImapWatchConfig, SaslConfig},
-        proxy::ProxyConfig,
-        tls::TlsProviderConfig,
-    };
+    use crate::config::imap::{ImapWatchConfig, SaslConfig};
     #[cfg(feature = "jmap")]
     use crate::{
         config::jmap::{JmapWatchConfig, PushWatchConfig},
@@ -619,9 +674,12 @@ mod tests {
     }
 
     #[test]
-    fn a_tilde_certificate_path_is_expanded_at_deserialize() {
+    fn a_tilde_certificate_path_is_expanded_as_it_loads() {
         let document = document("imap.tls.cert = \"~/certs/example.pem\"\n");
-        let config: Config = toml::from_str(&document).expect("parse the config");
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(document.as_bytes()).unwrap();
+
+        let config = Config::load(&[file.path().to_path_buf()]).expect("load the config");
         let cert = config.accounts["perso"]
             .imap
             .as_ref()
@@ -632,13 +690,27 @@ mod tests {
         assert!(cert.ends_with("certs/example.pem"));
     }
 
+    /// A `-c` path that is not UTF-8 is read as it is spelled, never with
+    /// its invalid bytes replaced.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_read_exactly() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"carillon-\xff.toml"));
+        fs::write(&path, document("")).unwrap();
+
+        let config = Config::load(&[path]).expect("load the config");
+        assert!(config.accounts.contains_key("perso"));
+    }
+
     #[test]
     fn an_unset_alpn_is_told_apart_from_an_empty_one() {
-        let unset: Config = toml::from_str(&document("")).expect("parse the config");
-        let empty: Config =
-            toml::from_str(&document("imap.alpn = []\n")).expect("parse the config");
+        let unset: Config = from_str(&document("")).expect("parse the config");
+        let empty: Config = from_str(&document("imap.alpn = []\n")).expect("parse the config");
         let listed: Config =
-            toml::from_str(&document("imap.alpn = [\"imap\"]\n")).expect("parse the config");
+            from_str(&document("imap.alpn = [\"imap\"]\n")).expect("parse the config");
 
         let alpn = |config: &Config| config.accounts["perso"].imap.as_ref().unwrap().alpn.clone();
 
@@ -650,7 +722,7 @@ mod tests {
     #[test]
     fn the_account_proxy_is_inherited_unless_the_backend_names_one() {
         let proxy = |extra: &str| {
-            let config: Config = toml::from_str(&document(extra)).expect("parse the config");
+            let config: Config = from_str(&document(extra)).expect("parse the config");
             let config = config.with_inherited_network();
             let imap = config.accounts["perso"].imap.clone().unwrap();
             imap.proxy.map(|proxy| proxy.url)
@@ -672,7 +744,7 @@ mod tests {
     #[test]
     fn the_account_tls_is_inherited_field_by_field() {
         let tls = |extra: &str| {
-            let config: Config = toml::from_str(&document(extra)).expect("parse the config");
+            let config: Config = from_str(&document(extra)).expect("parse the config");
             let config = config.with_inherited_network();
             config.accounts["perso"].imap.clone().unwrap().tls
         };
@@ -699,7 +771,7 @@ mod tests {
         assert_eq!(client.cert, PathBuf::from("/imap-me.pem"));
         assert_eq!(client.key, PathBuf::from("/imap-me.key"));
 
-        let err = toml::from_str::<Config>(&document("tls.client.cert = \"/me.pem\"\n"));
+        let err = from_str::<Config>(&document("tls.client.cert = \"/me.pem\"\n"));
         let err = err.expect_err("a certificate without its key").to_string();
         assert!(err.contains("missing field `key`"), "{err}");
     }
@@ -712,7 +784,43 @@ mod tests {
             password: Some(Secret::Raw(SecretString::from("secret"))),
         };
 
-        assert!(config.try_into_proxy(&mut SecretResolver::new()).is_err());
+        assert!(config.to_net_proxy(&SecretResolver::new()).is_err());
+    }
+
+    /// A proxy table refused for its URL or its missing username runs no
+    /// password command: the refusal comes first.
+    #[cfg(unix)]
+    #[test]
+    fn a_refused_proxy_runs_no_password_command() {
+        let dir = tempdir().unwrap();
+        let runs = dir.path().join("runs");
+        let line = format!("echo run >> '{}'; echo p", runs.display());
+        let password = Secret::Command(CommandConfig::Shell(line));
+        let shutdown = Default::default();
+
+        let tables = [
+            ("https://127.0.0.1:3128", Some("u")),
+            ("socks5://127.0.0.1:1080", None),
+        ];
+
+        for (url, username) in tables {
+            let proxy = ProxyConfig {
+                url: String::from(url),
+                username: username.map(String::from),
+                password: Some(password.clone()),
+            };
+            let resolver = &mut SecretResolver::new();
+            let view = app::AppView::new(
+                &TlsConfig::default(),
+                Some(&proxy),
+                resolver,
+                &shutdown,
+                None,
+            );
+            assert!(view.is_err(), "{url}");
+        }
+
+        assert!(!runs.exists());
     }
 
     /// A JMAP account in the shape the tests below vary.
@@ -724,7 +832,7 @@ mod tests {
              jmap.auth.bearer.token.raw = \"token\"\n\
              {extra}"
         );
-        let config: Config = toml::from_str(&document)?;
+        let config: Config = from_str(&document)?;
         config.accounts["perso"].validate()?;
 
         Ok(config)
@@ -799,7 +907,7 @@ mod tests {
     #[test]
     fn a_notification_is_refused_by_a_build_that_cannot_show_it() {
         let document = document("imap.hooks.on-message-add.notify.summary = \"$id\"\n");
-        let err = toml::from_str::<Config>(&document).expect_err("no notify feature");
+        let err = from_str::<Config>(&document).expect_err("no notify feature");
 
         assert!(err.to_string().contains("`notify` cargo feature"), "{err}");
     }
@@ -808,7 +916,7 @@ mod tests {
     #[test]
     fn an_alarm_hook_is_a_calendar_s() {
         let read = |block: &str| -> Result<Config> {
-            let config: Config = toml::from_str(&format!("[accounts.perso]\n{block}"))?;
+            let config: Config = from_str(&format!("[accounts.perso]\n{block}"))?;
             config.accounts["perso"].validate()?;
             Ok(config)
         };
@@ -858,7 +966,7 @@ mod tests {
         use crate::birthday::BirthdayRule;
 
         let read = |block: &str| -> Result<Config> {
-            let config: Config = toml::from_str(&format!("[accounts.perso]\n{block}"))?;
+            let config: Config = from_str(&format!("[accounts.perso]\n{block}"))?;
             config.accounts["perso"].validate()?;
             Ok(config)
         };
@@ -961,7 +1069,7 @@ mod tests {
     #[cfg(api)]
     fn api(block: &str) -> Result<Config> {
         let document = format!("[accounts.perso]\n{block}");
-        let config: Config = toml::from_str(&document)?;
+        let config: Config = from_str(&document)?;
         config.accounts["perso"].validate()?;
 
         Ok(config)
@@ -1056,7 +1164,7 @@ mod tests {
         }
 
         for (level, document) in documents {
-            let err = toml::from_str::<Config>(&document).expect_err(level);
+            let err = from_str::<Config>(&document).expect_err(level);
             let err = err.to_string();
             assert!(err.contains("unknown field `colour`"), "{level}: {err}");
         }
@@ -1067,7 +1175,7 @@ mod tests {
     #[test]
     fn a_duration_takes_seconds_or_a_unit() {
         let read = |line: &str| {
-            let config: Config = toml::from_str(&document(line)).expect(line);
+            let config: Config = from_str(&document(line)).expect(line);
             config.accounts["perso"].imap.clone().unwrap().watch
         };
 
@@ -1085,7 +1193,7 @@ mod tests {
         assert_eq!(idle.timeout(), Some(Duration::from_secs(7200)));
 
         let line = "imap.watch.poll.interval = \"5 minutes\"\n";
-        let err = toml::from_str::<Config>(&document(line)).expect_err(line);
+        let err = from_str::<Config>(&document(line)).expect_err(line);
         assert!(err.to_string().contains("Invalid duration"), "{err}");
     }
 
@@ -1099,7 +1207,7 @@ mod tests {
                  jmap.auth.bearer.token.raw = \"token\"\n\
                  jmap.watch.push.ping = {value}\n"
             );
-            let config: Config = toml::from_str(&document(&line)).expect(&line);
+            let config: Config = from_str(&document(&line)).expect(&line);
             let jmap = config.accounts["perso"].jmap.clone().unwrap();
             let Some(JmapWatchConfig::Push(push)) = jmap.watch else {
                 panic!("{line}: a push");
@@ -1151,7 +1259,7 @@ mod tests {
         ));
 
         for (line, key) in cases {
-            let err = toml::from_str::<Config>(&document(line)).expect_err(line);
+            let err = from_str::<Config>(&document(line)).expect_err(line);
             let err = err.to_string();
             let unknown = format!("unknown field `{key}`");
 
@@ -1169,7 +1277,7 @@ mod tests {
              imap.sasl.plain.password.cmd = \"pass show imap\"\n\
              imap.hooks.on-message-add.command = \"true\"\n",
         );
-        let config: Config = toml::from_str(&document).expect("the aliases");
+        let config: Config = from_str(&document).expect("the aliases");
         let imap = config.accounts["perso"].imap.as_ref().unwrap();
 
         assert!(imap.hooks.on_message_add.is_some());
@@ -1185,7 +1293,7 @@ mod tests {
     fn a_hook_reads_cmd_as_its_command() {
         let line = "imap.hooks.on-message-add.cmd = \"true\"\n\
                     imap.hooks.on-flag-add.cmd = [\"notify-send\", \"$flag\"]\n";
-        let config: Config = toml::from_str(&document(line)).expect("the alias");
+        let config: Config = from_str(&document(line)).expect("the alias");
         let hooks = &config.accounts["perso"].imap.as_ref().unwrap().hooks;
 
         let add = hooks.on_message_add.as_ref().unwrap().command.as_ref();
@@ -1200,7 +1308,7 @@ mod tests {
 
         let both = "imap.hooks.on-message-add.cmd = \"true\"\n\
                     imap.hooks.on-message-add.command = \"true\"\n";
-        let err = toml::from_str::<Config>(&document(both)).expect_err("two commands");
+        let err = from_str::<Config>(&document(both)).expect_err("two commands");
         assert!(err.to_string().contains("command"), "{err}");
     }
 
@@ -1211,7 +1319,7 @@ mod tests {
                     imap.hooks.on-message-add.timeout = \"90s\"\n\
                     imap.hooks.on-flag-add.command = \"true\"\n\
                     imap.hooks.on-flag-add.timeout = 5\n";
-        let config: Config = toml::from_str(&document(line)).expect("the timeouts");
+        let config: Config = from_str(&document(line)).expect("the timeouts");
         let hooks = &config.accounts["perso"].imap.as_ref().unwrap().hooks;
 
         let add = hooks.on_message_add.as_ref().unwrap().timeout;
@@ -1221,7 +1329,7 @@ mod tests {
 
         let zero = "imap.hooks.on-message-add.command = \"true\"\n\
                     imap.hooks.on-message-add.timeout = 0\n";
-        let err = toml::from_str::<Config>(&document(zero)).expect_err("zero");
+        let err = from_str::<Config>(&document(zero)).expect_err("zero");
         assert!(err.to_string().contains("timeout of zero"), "{err}");
     }
 
@@ -1234,7 +1342,7 @@ mod tests {
                       caldav.server = \"http://localhost:5232\"\n\
                       carddav.addressbook = \"book\"\n\
                       carddav.home = \"http://localhost:5232/alice/\"\n";
-        let config: Config = toml::from_str(&document(blocks)).expect("no auth");
+        let config: Config = from_str(&document(blocks)).expect("no auth");
         let account = &config.accounts["perso"];
 
         let caldav = account.caldav.as_ref().unwrap();
@@ -1251,16 +1359,16 @@ mod tests {
         let hint = "Host `b\u{fc}cher.example` is not ASCII: write it in its Punycode form";
 
         for server in ["https://b\u{fc}cher.example/jmap", "b\u{fc}cher.example"] {
-            let err = crate::jmap::parse_server(server).unwrap_err();
+            let err = parse_server(server).unwrap_err();
             assert!(err.to_string().contains(hint), "{server}: {err}");
         }
 
         let home = "caldav.calendar = \"work\"\n\
                     caldav.home = \"https://alice@b\u{fc}cher.example:8443/cal/\"\n";
-        let err = toml::from_str::<Config>(&document(home)).unwrap_err();
+        let err = from_str::<Config>(&document(home)).unwrap_err();
         assert!(err.to_string().contains(hint), "{err}");
 
-        let url = crate::jmap::parse_server("https://xn--bcher-kva.example/jmap").unwrap();
+        let url = parse_server("https://xn--bcher-kva.example/jmap").unwrap();
         assert_eq!(Some("xn--bcher-kva.example"), url.host_str());
     }
 
@@ -1271,14 +1379,14 @@ mod tests {
     fn a_dav_block_takes_a_server_or_a_pinned_home() {
         let home = "caldav.calendar = \"work\"\n\
                     caldav.home = \"https://dav.example.org/cal/alice/\"\n";
-        let config: Config = toml::from_str(&document(home)).expect("a home");
+        let config: Config = from_str(&document(home)).expect("a home");
         config.accounts["perso"].validate().expect("a pinned home");
         let caldav = config.accounts["perso"].caldav.as_ref().unwrap();
         assert_eq!(None, caldav.server);
         assert_eq!("/cal/alice/", caldav.home.as_ref().unwrap().path());
 
         let neither = "carddav.addressbook = \"default\"\n";
-        let config: Config = toml::from_str(&document(neither)).expect("a block");
+        let config: Config = from_str(&document(neither)).expect("a block");
         let err = config.accounts["perso"].validate().expect_err("no route");
         let err = format!("{err:#}");
         assert!(err.contains("`carddav` needs `server`, or `home`"), "{err}");
@@ -1293,7 +1401,7 @@ mod tests {
                     pimdir.calendar = \"cal\"\n\
                     pimdir.account = \"work\"\n\
                     pimdir.hooks.on-alarm-trigger.command = \"true\"\n";
-        let config: Config = toml::from_str(&document(line)).expect("an account");
+        let config: Config = from_str(&document(line)).expect("an account");
         let pimdir = config.accounts["perso"].pimdir.as_ref().unwrap();
 
         assert_eq!(Some("work"), pimdir.account.as_deref());
@@ -1304,7 +1412,7 @@ mod tests {
     #[test]
     fn a_sample_argv_hook_naming_a_variable_runs_through_a_shell() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.sample.toml");
-        let sample = std::fs::read_to_string(&path).unwrap();
+        let sample = fs::read_to_string(&path).unwrap();
         let mut seen = 0;
 
         for line in sample.lines() {
@@ -1316,12 +1424,12 @@ mod tests {
                 continue;
             }
 
-            let value: toml::Value = toml::from_str(&format!("argv = [{value}")).unwrap();
+            let value: Value = from_str(&format!("argv = [{value}")).unwrap();
             let argv: Vec<&str> = value["argv"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter_map(toml::Value::as_str)
+                .filter_map(Value::as_str)
                 .collect();
             seen += 1;
 
@@ -1338,7 +1446,7 @@ mod tests {
     #[test]
     fn the_sample_names_every_hook() {
         let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.sample.toml");
-        let sample = std::fs::read_to_string(&path).unwrap();
+        let sample = fs::read_to_string(&path).unwrap();
 
         for hook in [
             "on-message-add",
@@ -1369,7 +1477,7 @@ mod tests {
 
         use tempfile::NamedTempFile;
 
-        use super::*;
+        use crate::config::tests::*;
 
         /// Checks config.sample.toml parses as written and once per rank
         /// fully uncommented, `example` its only account and the default

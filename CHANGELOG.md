@@ -6,6 +6,36 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Carillon runs every protocol library of the family on hosts of its own, none of their blocking clients left in the binary. A read looks at a requested shutdown every second on every backend, so Ctrl+C now ends a JMAP, Microsoft Graph or Google request in flight within a second, where it took up to 5 or 60 seconds.
+- Changed the hosts to one io-free catalogue (`app!`) of the std host of each domain (io-net-std, io-fs-std, io-env-std, io-process-std, io-random-std) and the notify host of the target, network, files, environment, programs and notifications, which each session builds from its backend's TLS and proxy tables: the configuration loads as an I/O-free coroutine of pimalaya-config, secret commands run through the process module (the terminal still lent to them), hook notifications go through the notify module. Keys, locations, layering, messages, codes and exit statuses are unchanged.
+- Changed the hook notifications on Linux and the BSDs to go through libdbus (io-notify-dbus, `vendored` building it from source), macOS and Windows keeping their native notification centres through notify-rust (io-notify-rust). A build without `notify` no longer builds or links libdbus.
+- Opening a connection, its TLS handshake and each write are bounded at one minute, where a server accepting and never answering held a session, and a Ctrl+C, until TCP gave up. `account check` waits that minute too on a server silent in its TLS handshake, where it failed after a second.
+- The HTTP backends keep one connection per origin. JMAP follows the origins its session names, so a server naming a host Carillon cannot reach (a container's own name) now fails with a network error; an idle connection the server closed is opened again before the next request, a `GET`, `PROPFIND` or `REPORT` lost on a reused connection sent again once, a `POST` never.
+- An href a DAV server returns is asked of the configured server under its path alone, never of the origin it names.
+- A JMAP event stream lost before its head is opened again quietly, as one lost later is.
+- ALPN is offered under native-tls too, as `alpn` says.
+- Error texts read one level per message; codes and exit statuses are unchanged.
+- The TLS features forward to io-net-std alone, and only when a network backend is built, so a build without one builds no network host; `vendored` forwards to io-net-std, io-notify-dbus and io-pimdir.
+- A build without a network backend (`--no-default-features --features rustls-ring,maildir` or `pimdir`) reads the account's `tls` and `proxy` tables as any build does, where it loaded them unread: a malformed one (`tls.client.cert` without its `key`, an unknown key) is now refused there too.
+- The minimum Rust version is 1.92.
+- Every network session opens through an io-pim endpoint, a Basic username holding a colon being refused before the DAV server is asked, and the IMAP watch runs io-pim's watch with its reconnection. An IMAP mailbox recreated under its name (another UIDVALIDITY) is now taken as a new baseline without a `session-lost` and a reconnection, so a message arriving right after is reported rather than lost in the next session's baseline.
+- The JMAP watch runs io-pim's watch too, still on one session for every configured domain. A session lost to the network now resumes from what it knew, so a message, a card or an event added or removed during an outage fires its hook where it was lost in the next session's baseline. An arrival's envelope is read on a second session, and a push watch's requests wait three pings for a silent server, as its stream does.
+- Changed `account check` to send a JMAP account one `Core/echo` after opening its session: the watch follows the API host the session names, so one out of reach failed it while the check answered OK.
+
+### Fixed
+
+- An IMAP watch whose server never completes one of its commands (the DONE ending an IDLE, an EXAMINE, a UID FETCH) fails after 60 seconds of silence and is reopened, resuming from what it knew, where it held the account until carillon was restarted.
+- An IMAP watch on a mailbox never written (`HIGHESTMODSEQ 0`) or without modification sequences (`NOMODSEQ`) no longer fails under QRESYNC: it re-reads the mailbox until the server names a resync point (io-imap 3fe6063).
+- Fixed the hooks of an IMAP mailbox named by a role (`imap.mailbox = "sent"` where the server names it `Envoyés`) firing with an empty sender and subject: the envelope is read in the mailbox the watch resolved.
+
+### Security
+
+- An `https://` proxy URL is refused: TLS to the proxy is not supported, and taking it as plain HTTP sent its credentials in clear.
+- The first proxy variable set in the environment is the only one read, and an invalid one fails the connection instead of being skipped for the next one or a direct connection.
+- Proxy credentials are percent-decoded, and refused when they could never authenticate. A proxy URL naming its scheme's default port reaches that port.
+
 ## [1.0.0] - 2026-11-26
 
 Carillon 1 is the first stable release: a local watcher firing hooks on what changes in mailboxes, addressbooks and calendars, over IMAP, JMAP, Maildir, CalDAV, CardDAV, Microsoft Graph, the Google APIs and the pimdir store Neverest syncs, alarms of events and tasks included. It shares the configuration and hook shapes of the other Pimalaya CLIs, and prints what it observes as events, `--json` feeding status bars and scripts.

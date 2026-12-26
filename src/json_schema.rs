@@ -20,7 +20,10 @@ use pimalaya_cli::{
     error::ErrorReport,
 };
 
-use crate::error::ErrorCode;
+use crate::{
+    error::ErrorCode,
+    stream::{WatchOutput, WatchStreamEvent},
+};
 
 /// Builds the command-to-schema registry consumed by `json-schema <DIR>`.
 ///
@@ -33,8 +36,8 @@ pub fn registry() -> JsonSchemaRegistry {
     registry.insert::<AccountListOutput>("carillon-account-list");
     registry.insert::<AccountCheckOutput<ErrorCode>>("carillon-account-check");
     registry.insert::<AccountCheckOutput<ErrorCode>>("carillon-check");
-    registry.insert::<crate::stream::WatchOutput>("carillon-watch");
-    registry.insert_events::<crate::stream::WatchStreamEvent>("carillon-watch");
+    registry.insert::<WatchOutput>("carillon-watch");
+    registry.insert_events::<WatchStreamEvent>("carillon-watch");
     registry.insert::<ErrorReport<ErrorCode>>("carillon-error");
 
     registry
@@ -46,8 +49,7 @@ mod tests {
     use pimalaya_cli::{clap::commands::json_schema::output_schema, error::ErrorReport};
     use serde_json::json;
 
-    use super::registry;
-    use crate::{cli::Cli, error::ErrorCode};
+    use crate::{cli::Cli, error::ErrorCode, json_schema::registry};
 
     /// The runnable commands printing nothing, so described by no schema:
     /// the bare binary prints its help.

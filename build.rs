@@ -10,6 +10,11 @@ const NETWORK: &[&str] = &[
 const DAV: &[&str] = &["CALDAV", "CARDDAV"];
 /// The vendor REST APIs, bearer-only and polled.
 const API: &[&str] = &["MSGRAPH", "GMAIL", "GCAL", "GPEOPLE"];
+/// The backends opening their sessions through an io-pim endpoint, set as
+/// `endpoint`.
+const ENDPOINT: &[&str] = &[
+    "IMAP", "JMAP", "CALDAV", "CARDDAV", "MSGRAPH", "GMAIL", "GCAL", "GPEOPLE",
+];
 /// The backends firing the alarms of a calendar.
 const ALARM: &[&str] = &["CALDAV", "PIMDIR"];
 /// The backends firing the birthdays and anniversaries of an addressbook.
@@ -34,6 +39,7 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(network)");
     println!("cargo::rustc-check-cfg=cfg(api)");
     println!("cargo::rustc-check-cfg=cfg(dav)");
+    println!("cargo::rustc-check-cfg=cfg(endpoint)");
     println!("cargo::rustc-check-cfg=cfg(alarm)");
     println!("cargo::rustc-check-cfg=cfg(birthday)");
     println!("cargo::rustc-check-cfg=cfg(firing)");
@@ -46,6 +52,10 @@ fn main() {
 
     if DAV.iter().any(enabled) {
         println!("cargo::rustc-cfg=dav");
+    }
+
+    if ENDPOINT.iter().any(enabled) {
+        println!("cargo::rustc-cfg=endpoint");
     }
 
     if ALARM.iter().any(enabled) {

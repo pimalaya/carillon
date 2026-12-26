@@ -1,0 +1,2 @@
+{"accounts":[{"account":"a","backends":[{"backend":"imap","code":null,"error":"<error>","ok":false,"tls":null}]}]}
+exit: Some(3)

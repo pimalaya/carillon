@@ -8,18 +8,22 @@
 //! `account list` reading every account without opening one, and `check`
 //! still running `account check`.
 
+#[cfg(any(feature = "imap", feature = "jmap"))]
+use std::thread;
+#[cfg(feature = "imap")]
+use std::time::{Duration, Instant};
 use std::{
     fs,
     path::Path,
     process::{Command, Output, Stdio},
 };
-#[cfg(feature = "imap")]
+#[cfg(feature = "jmap")]
 use std::{
-    thread,
-    time::{Duration, Instant},
+    io::{BufRead, BufReader, Write},
+    net::{SocketAddr, TcpListener},
 };
 
-use serde_json::Value;
+use serde_json::{Value, from_slice, from_str, json};
 use tempfile::TempDir;
 
 /// Runs the binary with `--json`, the configuration `toml` and `args`.
@@ -48,7 +52,7 @@ fn run_in(home: &Path, config: &Path, args: &[&str]) -> Output {
 fn failure(output: &Output) -> Value {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
-    serde_json::from_str(&stdout).unwrap()
+    from_str(&stdout).unwrap()
 }
 
 /// The commands taking one account or every one, `check` the hidden
@@ -139,12 +143,12 @@ fn account_list_prints_every_account_and_its_backends() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(0), "{stdout}");
 
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let declared = [
         ("maildir", cfg!(feature = "maildir")),
         ("caldav", cfg!(feature = "caldav")),
     ];
-    let expected = serde_json::json!({"accounts": [
+    let expected = json!({"accounts": [
         {"name": "perso", "default": false, "backends": [], "notBuilt": []},
         {
             "name": "work",
@@ -187,7 +191,7 @@ work   maildir,caldav  default
 #[test]
 fn account_list_takes_no_account() {
     let output = run("[accounts.perso]\n[accounts.work]\n", &["account", "list"]);
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(0), "{json}");
     assert_eq!(json["accounts"].as_array().unwrap().len(), 2, "{json}");
@@ -294,10 +298,7 @@ fn a_pinned_backend_the_account_lacks_is_capability_missing() {
     let output = watch.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(1), "{stdout}");
-    let lines: Vec<Value> = stdout
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
+    let lines: Vec<Value> = stdout.lines().map(|line| from_str(line).unwrap()).collect();
     assert_eq!(lines[0]["event"], "session-lost", "{stdout}");
     assert_eq!(lines[0]["code"], "capability-missing", "{stdout}");
     assert_eq!(
@@ -336,11 +337,11 @@ fn a_check_row_names_the_tls_its_backend_inherited() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(output.status.code(), Some(3), "{stdout}");
 
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let account = &json["accounts"][0];
     assert_eq!(account["account"], "a", "{json}");
 
-    let tls = serde_json::json!({
+    let tls = json!({
         "provider": null,
         "crypto": "ring",
         "cert": "/etc/carillon/imap.pem",
@@ -374,7 +375,7 @@ fn maildir_check(dirs: &[&str], mailbox: &str) -> (Option<i32>, Value) {
 
     let output = run_in(home.path(), &path, &["account", "check"]);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     (
         output.status.code(),
         json["accounts"][0]["backends"][0].clone(),
@@ -406,4 +407,65 @@ fn a_maildir_check_codes_a_missing_mailbox() {
     assert_eq!(status, Some(3), "{row}");
     assert_eq!(row["ok"], false, "{row}");
     assert_eq!(row["code"], "mailbox-not-found", "{row}");
+}
+
+/// Serves a JMAP session naming an API nothing listens on, whatever the
+/// request, and returns its address.
+#[cfg(feature = "jmap")]
+fn jmap_session_without_api() -> SocketAddr {
+    let api = "http://127.0.0.1:1/";
+    let session = json!({
+        "username": "alice",
+        "accounts": {},
+        "primaryAccounts": {},
+        "capabilities": { "urn:ietf:params:jmap:core": {} },
+        "apiUrl": api,
+        "downloadUrl": api,
+        "uploadUrl": api,
+        "eventSourceUrl": api,
+        "state": "0",
+    });
+    let session = session.to_string();
+    let answer = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{session}",
+        session.len()
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let head = BufReader::new(&stream).lines().map_while(Result::ok);
+            head.take_while(|line| !line.is_empty()).for_each(drop);
+            let _ = stream.write_all(answer.as_bytes());
+        }
+    });
+
+    addr
+}
+
+/// A JMAP session naming an API out of reach fails the check, as it fails
+/// every watch.
+#[cfg(feature = "jmap")]
+#[test]
+fn a_check_fails_on_a_jmap_api_out_of_reach() {
+    let toml = format!(
+        "[accounts.a]\ndefault = true\n\
+         jmap.server = \"http://{}/session\"\n\
+         jmap.auth.bearer.token.raw = \"x\"\n\
+         jmap.mailbox = \"INBOX\"\n",
+        jmap_session_without_api()
+    );
+
+    let output = run(&toml, &["account", "check"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(output.status.code(), Some(3), "{stdout}");
+
+    let report: Value = from_str(&stdout).unwrap();
+    let row = &report["accounts"][0]["backends"][0];
+    assert_eq!(row["ok"], false, "{report}");
+    assert!(
+        row["error"].as_str().unwrap().contains("127.0.0.1:1"),
+        "{report}"
+    );
 }

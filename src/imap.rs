@@ -1,316 +1,293 @@
 //! # IMAP
 //!
-//! The IMAP backend: session opening, the mailbox watch, and the envelope
-//! resolution a hook may ask for.
+//! The IMAP backend: the binding an `imap` block translates into, the
+//! mailbox watch, and the envelope resolution a hook may ask for.
 //!
-//! The watch is io-imap's `ImapMailboxWatch`, which holds IDLE and reports
-//! UID-keyed deltas, named by the server under QRESYNC and diffed locally
-//! without it. This module only translates them, so carillon owns no
-//! watcher. What a watch knew when its connection was lost is handed to
-//! the next one, which reports what moved meanwhile.
+//! The watch is io-pim's `pim_watch` over io-imap's binding, which holds
+//! IDLE, or polls, and emits UID-keyed changes, named by the server under
+//! QRESYNC and diffed locally without it. It owns the reconnection: a
+//! lost session is opened again after a doubling delay, what the watch
+//! knew handed to the next one, which reports what moved meanwhile. This
+//! module runs it on an [`App`] of its own on the account's thread, each
+//! event the app's events module hands over translated as it comes, so
+//! carillon owns no watcher.
 //!
-//! A delta names a UID, never a subject, so [`Resolver`] reads the
-//! envelope on a second connection.
+//! A change names a UID, never a subject, so [`Resolver`] reads the
+//! envelope on a second endpoint, an app of its own.
 
 use std::{
     collections::BTreeSet,
-    io::Write,
     num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc::RecvTimeoutError,
     },
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow, bail};
+use io_free::{io::Io, run::Run};
 use io_imap::{
-    client::{
-        ImapClientError, ImapClientStd, ImapClientStdConnectOptions, ImapMailboxWatchStream,
-        ImapMailboxWatchStreamOptions, default_port,
-    },
-    coroutine::{ImapCoroutine, ImapCoroutineState, ImapYield},
+    client::{ImapRunIo, ImapSession, error::ImapClientError},
+    pim::ImapPimConfig,
     rfc3501::{
-        examine::ImapMailboxExamine,
-        fetch::{ImapMessageFetchFirst, ImapMessageFetchOptions},
+        examine::imap_mailbox_examine,
+        fetch::{ImapMessageFetchOptions, imap_message_fetch_first},
     },
-    session::{ImapSessionOpenOptions, default_alpn},
+    session::{ImapSessionOpenOptions, ImapSessionTransport, default_alpn},
     types::{
         core::NString,
         envelope::Address,
         fetch::{MacroOrMessageDataItemNames, MessageDataItem, MessageDataItemName},
-        flag::Flag,
         mailbox::Mailbox,
-        response::{Capability, Code},
+        response::Code,
     },
-    watch::{ImapMailboxWatchEvent, ImapMailboxWatchState},
+    watch::ImapMailboxWatchState,
 };
-use io_sasl::mechanism::Sasl;
-use log::{debug, trace};
+use io_pim::{
+    capability::PimDomain,
+    endpoint::{PimEndpoint, PimEndpointSessionLocal, PimMemo},
+    mail::{flag::PimFlag, message::PimMessageTrash},
+    run::PimRun,
+    watch::{
+        PimChange, PimEvent, PimWatchCollection, PimWatchOptions, PimWatchParams, PimWatchSession,
+    },
+};
+use log::debug;
 use mime::codec::rfc2047;
-use pimalaya_config::secret::SecretResolver;
-use url::Url;
+use pimalaya_config::secret::{Secret, SecretResolver};
+use url::{ParseError, Url};
 
 use crate::{
-    config::{
-        imap::{ImapConfig, resolve_auto_id_params},
-        proxy::ProxyConfig,
+    app::{
+        App, AppView,
+        net::{SILENCE, labelled},
     },
-    error::ErrorCode,
+    config::imap::{ImapConfig, ImapWatchConfig, resolve_auto_id_params},
+    endpoint::{FreshEndpoint, resolved, retried_once},
+    error::{self, ErrorCode},
     event::{ItemSummary, WatchDomain, WatchEvent},
-    read,
 };
 
-/// How long a watch waits for an event before checking the shutdown
-/// flag again.
-const POLL_TICK: Duration = Duration::from_millis(500);
 /// How long a polling watch waits between two re-reads, unless the
 /// config says otherwise.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
-/// How long the watch worker, and the resolver, may sit in a read
-/// before looking at the shutdown flag again.
-const READ_TIMEOUT: Duration = Duration::from_secs(1);
-/// Per-read scratch buffer for the resolver, which reads envelopes only.
-const READ_BUF: usize = 8 * 1024;
 
-/// Opens an authenticated session, with the capabilities the handshake
-/// reported.
-///
-/// Every protocol decision (transport from the scheme, STARTTLS ordering,
-/// the `ID` quirk, the SASL-IR policy) belongs to io-imap's session
-/// coroutine; this only resolves the config into its inputs.
-///
-/// The credential is resolved through `resolver`, so a caller opening
-/// several backends of one account spawns each distinct credential
-/// command once.
-pub fn open(
-    config: &ImapConfig,
-    resolver: &mut SecretResolver,
-) -> Result<(ImapClientStd, Vec<Capability<'static>>)> {
-    let alpn = config.alpn.clone().unwrap_or_else(default_alpn);
-    let tls = config.tls.clone().into_tls(alpn);
+/// What the watch reports beside its changes.
+pub struct ImapWatchReport<O, L, E> {
+    /// Called once each session's mailbox is examined, right before its
+    /// first wait.
+    pub on_open: O,
+    /// Called with the failure of each session lost, the watch opening
+    /// another after a delay.
+    pub on_lost: L,
+    /// Called with each change.
+    pub on_event: E,
+}
 
+/// The binding of an `imap` block and the secret of its SASL mechanism.
+///
+/// A mechanism needing a host is refused over a server URL naming none,
+/// a local socket.
+pub fn binding(config: &ImapConfig) -> Result<(ImapPimConfig, Option<Secret>)> {
     let server = parse_server(&config.server)?;
-    let sasl: Option<Sasl> = config
-        .sasl
-        .clone()
-        .map(|sasl| {
-            let host = server
-                .host_str()
-                .ok_or_else(|| anyhow!("Cannot derive host from IMAP server `{server}`"))?;
-            // NOTE: url knows no imap(s) default port, so the fallback is
-            // the scheme default io-imap connects with.
-            let port = server.port().unwrap_or(default_port(server.scheme()));
-            sasl.try_into_sasl(host, port, resolver)
-        })
-        .transpose()?;
 
-    let opts = ImapClientStdConnectOptions {
-        tls,
-        proxy: ProxyConfig::resolve(config.proxy.clone(), resolver)?,
-        sasl,
+    let (sasl, secret) = match &config.sasl {
+        Some(_) if server.host_str().is_none() => {
+            bail!("Cannot derive host from IMAP server `{server}`")
+        }
+        Some(sasl) => {
+            let (sasl, secret) = sasl.to_pim();
+            (Some(sasl), secret)
+        }
+        None => (None, None),
+    };
+
+    let binding = ImapPimConfig {
+        transport: ImapSessionTransport::from_url(&server)?,
         session: ImapSessionOpenOptions {
             starttls: config.starttls,
             auto_id: resolve_auto_id_params(&config.id)?,
             sasl_ir: config.sasl_ir,
+            alpn: config.alpn.clone().unwrap_or_else(default_alpn),
             ..Default::default()
         },
+        sasl,
+        sort_fallback: None,
     };
 
-    debug!("opening imap session");
-    trace!("server: {server}");
-
-    Ok(ImapClientStd::connect(&server, opts)?)
+    Ok((binding, secret))
 }
 
-/// Watches `collection` over a held IDLE, until the connection ends or
-/// `shutdown` is set.
+/// The view an IMAP session opens a connection with: the backend's TLS
+/// and proxy, the proxy password resolved through `resolver`, each read
+/// looking at `shutdown` and waiting [`SILENCE`] at most.
+fn view(
+    config: &ImapConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<AppView> {
+    let proxy = config.proxy.as_ref();
+    AppView::new(&config.tls, proxy, resolver, shutdown, Some(SILENCE))
+}
+
+/// Opens a session and drops it, which is what `account check` needs.
 ///
-/// io-imap runs the watch on its own thread and hands events over a
-/// channel, so this loop stays free to notice a shutdown between them.
+/// The credential is resolved through `resolver`, so a caller opening
+/// several backends of one account spawns each distinct credential command
+/// once.
+pub fn probe(config: &ImapConfig, resolver: &mut SecretResolver) -> Result<()> {
+    open(config, resolver, &Arc::default())?;
+    Ok(())
+}
+
+/// Opens a session on an app of its own, its reads looking at
+/// `shutdown`: the credential, then the proxy password, resolved through
+/// `resolver`.
 ///
-/// `resume` holds what the previous watch of the account knew, taken to
-/// resume from and left for the next one when the connection is lost.
+/// Every protocol decision (transport from the scheme, STARTTLS ordering,
+/// the `ID` quirk, the SASL-IR policy) belongs to io-imap's binding; this
+/// only translates the config into it.
+fn open(
+    config: &ImapConfig,
+    resolver: &mut SecretResolver,
+    shutdown: &Arc<AtomicBool>,
+) -> Result<(App<'static>, PimEndpoint<ImapPimConfig>)> {
+    let (binding, secret) = binding(config)?;
+    let mut endpoint = PimEndpoint::new(binding, resolved(secret, resolver)?);
+    let mut app = App::from_view(view(config, resolver, shutdown)?);
+
+    app.modules.net.forget_silence();
+    let memo = &mut PimMemo::new();
+    let opened = app.run(|io| PimEndpointSessionLocal::open(&mut endpoint, io, memo));
+    let silent = app.modules.net.silent();
+    opened.map_err(|err| labelled(error::pim(err), silent))?;
+
+    Ok((app, endpoint))
+}
+
+/// Watches `collection` until `shutdown` is set, over a held IDLE, or
+/// re-reading it every `poll` when given, for a server whose IDLE cannot
+/// be trusted.
 ///
-/// `on_open` is called once the session is authenticated and its mailbox
-/// examined, right before the first wait.
-pub fn watch_idle(
+/// The watch runs on this thread, its reads waking each second to look at
+/// the shutdown, and each event it emits reaches `report` before it reads
+/// on. A session lost while shutting down is no news and is not reported.
+///
+/// `resume` holds what the watch knows, lent to it: a session lost keeps
+/// it for the next one, a refusal drops it for a new baseline, and a
+/// mailbox recreated meanwhile is taken as one silently.
+///
+/// The watch reconnects by itself, each session resolving its credential
+/// and its proxy password again; it returns once `shutdown` ends it, or
+/// with the failure it cannot try again (a server without IDLE and no
+/// poll asked).
+pub fn watch(
     config: &ImapConfig,
     collection: &str,
-    timeout: Option<Duration>,
+    poll: Option<Duration>,
     resume: &mut Option<ImapMailboxWatchState>,
     shutdown: &Arc<AtomicBool>,
-    on_open: impl FnOnce(),
-    on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
+    opts: PimWatchOptions,
+    report: ImapWatchReport<
+        impl FnMut(),
+        impl FnMut(anyhow::Error),
+        impl FnMut(WatchEvent, Option<ItemSummary>),
+    >,
 ) -> Result<()> {
-    watch(
-        config,
-        collection,
-        Wait::Idle(timeout),
-        resume,
-        shutdown,
-        on_open,
-        on_event,
-    )
-}
+    let ImapWatchReport {
+        mut on_open,
+        mut on_lost,
+        mut on_event,
+    } = report;
 
-/// Watches `collection` the same way, re-reading on an interval instead
-/// of holding IDLE.
-///
-/// For a server whose IDLE cannot be trusted: it costs a re-read per
-/// interval and notices a change that much later, which is why it is
-/// asked for rather than fallen back on.
-///
-/// `on_open` is called once the session is authenticated and its mailbox
-/// examined, right before the first wait.
-pub fn watch_poll(
-    config: &ImapConfig,
-    collection: &str,
-    interval: Option<Duration>,
-    resume: &mut Option<ImapMailboxWatchState>,
-    shutdown: &Arc<AtomicBool>,
-    on_open: impl FnOnce(),
-    on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
-) -> Result<()> {
-    let interval = interval.unwrap_or(POLL_INTERVAL);
+    let (binding, secret) = binding(config)?;
+    let mut endpoint = FreshEndpoint(PimEndpoint::new(binding, secret));
+    let mut app = App::from_view(view(config, &mut SecretResolver::new(), shutdown)?);
 
-    watch(
-        config,
-        collection,
-        Wait::Poll(interval),
-        resume,
-        shutdown,
-        on_open,
-        on_event,
-    )
-}
-
-/// How a watch waits for the server between two reads of its mailbox.
-enum Wait {
-    /// Holds IDLE, re-issued after the timeout given, io-imap's own
-    /// default when `None`.
-    Idle(Option<Duration>),
-    /// Re-reads the mailbox on the interval given.
-    Poll(Duration),
-}
-
-/// Opens the session, drains its watch stream, and closes it either way.
-///
-/// `on_open` is called once the session is connected and authenticated
-/// and io-imap's worker examined the mailbox, before the first wait.
-fn watch(
-    config: &ImapConfig,
-    collection: &str,
-    wait: Wait,
-    resume: &mut Option<ImapMailboxWatchState>,
-    shutdown: &Arc<AtomicBool>,
-    on_open: impl FnOnce(),
-    mut on_event: impl FnMut(WatchEvent, Option<ItemSummary>),
-) -> Result<()> {
-    let (client, capability) = open(config, &mut SecretResolver::new())?;
-    let watched = Mailbox::try_from(collection.to_string())
-        .map_err(|err| anyhow!("Invalid mailbox name `{collection}`: {err}"))?;
+    let renewed = config.clone();
+    let renewing = shutdown.clone();
+    app.modules.net.renew(Box::new(move || {
+        let view = view(&renewed, &mut SecretResolver::new(), &renewing)?;
+        Ok(view.net)
+    }));
 
     if resume.is_some() {
         debug!("resuming the imap watch from what the last one knew");
     }
 
-    let (idle_timeout, poll) = match wait {
-        Wait::Idle(timeout) => (timeout, None),
-        Wait::Poll(interval) => (None, Some(interval)),
+    let watching = shutdown.clone();
+    app.modules.events.sink = Some(Box::new(move |event| match event {
+        PimEvent::Session(PimWatchSession::Opened) => debug!("imap session opened"),
+        PimEvent::Session(PimWatchSession::Watching) => on_open(),
+        PimEvent::Session(PimWatchSession::Lost { error, retry }) => {
+            match watching.load(Ordering::SeqCst) {
+                true => debug!("imap session ended while shutting down: {error}"),
+                false => on_lost(error::pim(error).context("imap watch failed")),
+            }
+
+            debug!("reopening the imap session in {retry:?}");
+        }
+        PimEvent::Changes(batch) => {
+            for event in batch.changes.into_iter().flat_map(translate) {
+                on_event(event, None);
+            }
+        }
+    }));
+
+    let mailbox = PimWatchCollection {
+        domain: PimDomain::Mail,
+        name: collection,
     };
-    let opts = ImapMailboxWatchStreamOptions {
-        resume_from: resume.take(),
-        shutdown_poll: READ_TIMEOUT,
-        idle_timeout,
+    let params = PimWatchParams {
+        collections: &[mailbox],
         poll,
+        idle: idle_timeout(config),
     };
-    let stream = client.watch_mailbox(watched, &capability, opts)?;
 
-    // NOTE: a worker ending before its EXAMINE opened the mailbox leaves
-    // its error on the stream, which the drain hands back.
-    while !shutdown.load(Ordering::SeqCst) {
-        match stream.wait_opened(POLL_TICK) {
-            Ok(()) => {
-                on_open();
-                break;
-            }
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
-    }
-
-    let result = drain(&stream, shutdown, &mut on_event);
-    // NOTE: this winds the worker down cleanly, whether the exit is a
-    // shutdown or a failed connection.
-    let state = stream.into_state();
-
-    match result {
-        Ok(()) => *resume = state?,
-        // NOTE: a refusal takes a new baseline: a mailbox recreated
-        // meanwhile would refuse the state of the old one forever.
-        Err(err) => {
-            if err.is_connection_lost() {
-                *resume = state.ok().flatten();
-            }
-
-            return Err(err).context("imap watch failed");
-        }
-    }
-
-    Ok(())
+    let watched = app.watch(&mut endpoint, &mut PimMemo::new(), &params, resume, opts);
+    watched.map_err(error::pim)
 }
 
-/// Drains the watch stream into `on_event` until shutdown or failure.
-fn drain(
-    stream: &ImapMailboxWatchStream,
-    shutdown: &Arc<AtomicBool>,
-    on_event: &mut impl FnMut(WatchEvent, Option<ItemSummary>),
-) -> Result<(), ImapClientError> {
-    while !shutdown.load(Ordering::SeqCst) {
-        match stream.recv_timeout(POLL_TICK) {
-            Ok(Ok(event)) => {
-                for event in translate(event) {
-                    on_event(event, None);
-                }
-            }
-            Ok(Err(err)) => return Err(err),
-            Err(RecvTimeoutError::Timeout) => continue,
-            Err(RecvTimeoutError::Disconnected) => break,
-        }
+/// How long an IDLE is held before it is issued again, the config's
+/// `watch.idle.timeout`, io-imap's own default when unset.
+fn idle_timeout(config: &ImapConfig) -> Option<Duration> {
+    match &config.watch {
+        Some(ImapWatchConfig::Idle(idle)) => idle.timeout(),
+        _ => None,
     }
-
-    Ok(())
 }
 
-/// Maps one io-imap delta onto carillon's vocabulary.
+/// The interval a polling watch re-reads its mailbox at, `interval` or
+/// [`POLL_INTERVAL`].
+pub fn poll_interval(interval: Option<Duration>) -> Duration {
+    interval.unwrap_or(POLL_INTERVAL)
+}
+
+/// Maps one change onto carillon's vocabulary.
 ///
-/// A flag delta names every flag that moved at once, and a hook fires
-/// for one flag, so a delta of several becomes several events.
-fn translate(event: ImapMailboxWatchEvent) -> Vec<WatchEvent> {
-    match event {
-        ImapMailboxWatchEvent::EnvelopeAdded { uid, .. } => vec![WatchEvent::ItemAdded {
-            domain: WatchDomain::Message,
-            id: uid.to_string(),
-        }],
-        ImapMailboxWatchEvent::EnvelopeRemoved { uid } => vec![WatchEvent::ItemRemoved {
-            domain: WatchDomain::Message,
-            id: uid.to_string(),
-        }],
-        ImapMailboxWatchEvent::FlagsAdded { uid, flags } => render_flags(&flags)
+/// A flag change names every flag that moved at once, and a hook fires
+/// for one flag, so a change of several becomes several events.
+fn translate(change: PimChange) -> Vec<WatchEvent> {
+    let domain = WatchDomain::Message;
+
+    match change {
+        PimChange::Added(id) => vec![WatchEvent::ItemAdded { domain, id }],
+        PimChange::Removed(id) => vec![WatchEvent::ItemRemoved { domain, id }],
+        PimChange::Edited(id) => vec![WatchEvent::ItemChanged { domain, id }],
+        PimChange::FlagsAdded { id, flags } => render_flags(&flags)
             .into_iter()
             .map(|flag| WatchEvent::FlagAdded {
-                domain: WatchDomain::Message,
-                id: uid.to_string(),
+                domain,
+                id: id.clone(),
                 flag,
             })
             .collect(),
-        ImapMailboxWatchEvent::FlagsRemoved { uid, flags } => render_flags(&flags)
+        PimChange::FlagsRemoved { id, flags } => render_flags(&flags)
             .into_iter()
             .map(|flag| WatchEvent::FlagRemoved {
-                domain: WatchDomain::Message,
-                id: uid.to_string(),
+                domain,
+                id: id.clone(),
                 flag,
             })
             .collect(),
@@ -319,34 +296,39 @@ fn translate(event: ImapMailboxWatchEvent) -> Vec<WatchEvent> {
 
 /// Renders IMAP flags under the names JMAP and Maildir report, so
 /// `$flag` reads `Seen` on every backend; other keywords stay as sent.
-fn render_flags(flags: &[Flag<'static>]) -> BTreeSet<String> {
+fn render_flags(flags: &[PimFlag]) -> BTreeSet<String> {
     flags
         .iter()
-        .map(|flag| match flag {
-            Flag::Answered => String::from("Answered"),
-            Flag::Deleted => String::from("Deleted"),
-            Flag::Draft => String::from("Draft"),
-            Flag::Flagged => String::from("Flagged"),
-            Flag::Seen => String::from("Seen"),
-            Flag::Keyword(atom) if atom.as_ref().eq_ignore_ascii_case("$forwarded") => {
-                String::from("Passed")
+        .map(|flag| {
+            let shared = ["Answered", "Deleted", "Draft", "Flagged", "Seen"]
+                .into_iter()
+                .find(|name| match flag.raw.strip_prefix('\\') {
+                    Some(raw) => raw.eq_ignore_ascii_case(name),
+                    None => false,
+                });
+
+            match shared {
+                Some(name) => String::from(name),
+                None if flag.raw.eq_ignore_ascii_case("$forwarded") => String::from("Passed"),
+                None => flag.raw.clone(),
             }
-            flag => flag.to_string(),
         })
         .collect()
 }
 
-/// A second connection, opened lazily, turning a UID into the envelope a
+/// A second endpoint, opened lazily, turning a UID into the envelope a
 /// notification wants.
 ///
-/// The watch connection is busy holding IDLE, so resolving rides its own,
-/// opened on the first arrival a hook asks about and pumped here rather
-/// than by the client's runner, so a silent server cannot hold a Ctrl+C.
+/// The watch's session is busy holding IDLE, so resolving rides its own,
+/// an app of its own, its credential and proxy password resolved for it,
+/// opened on the first arrival a hook asks about, its reads looking at
+/// the shutdown flag and failing after [`SILENCE`] of silence, so a
+/// silent server holds neither a Ctrl+C nor the watch for long.
 pub struct Resolver<'a> {
     config: &'a ImapConfig,
     mailbox: &'a str,
     shutdown: &'a Arc<AtomicBool>,
-    client: Option<ImapClientStd>,
+    opened: Option<(App<'static>, PimEndpoint<ImapPimConfig>)>,
 }
 
 impl<'a> Resolver<'a> {
@@ -356,103 +338,68 @@ impl<'a> Resolver<'a> {
             config,
             mailbox,
             shutdown,
-            client: None,
+            opened: None,
         }
     }
 
     /// Fetches the envelope of `uid`, reconnecting once when the session
-    /// turns out to be dead.
+    /// turns out to be dead, and drops a session a fetch failed on
+    /// ([`retried_once`]), the server's silence named above the failure
+    /// when a read timed out on it.
     pub fn summary(&mut self, uid: &str) -> Result<ItemSummary> {
-        match self.fetch(uid) {
-            Ok(summary) => Ok(summary),
-            Err(err) if self.shutdown.load(Ordering::SeqCst) => Err(err),
-            Err(err) => {
-                debug!("resolver session lost, reconnecting: {err:#}");
-                self.client = None;
-                self.fetch(uid)
-            }
-        }
-    }
-
-    fn fetch(&mut self, uid: &str) -> Result<ItemSummary> {
-        let mailbox = Mailbox::try_from(self.mailbox.to_string())
-            .map_err(|err| anyhow!("Invalid mailbox name `{}`: {err}", self.mailbox))?;
-
         let parsed = uid
             .parse::<u32>()
             .ok()
             .and_then(NonZeroU32::new)
             .ok_or_else(|| anyhow!("Invalid UID `{uid}`"))?;
 
-        if self.client.is_none() {
-            let (mut client, _capability) = open(self.config, &mut SecretResolver::new())?;
-            // NOTE: the arrangement the watch worker makes: a read
-            // deadline to be woken up by, and no retry strategy to swallow
-            // the wakeup, so the loop below sees the shutdown flag.
-            client.stream.set_read_timeout(Some(READ_TIMEOUT))?;
-            client.stream.stop_retrying();
-            self.client = Some(client);
-        }
-
-        // NOTE: unwrapping is safe, the client was just opened.
-        let client = self.client.as_mut().unwrap();
+        let config = self.config;
+        let mailbox = self.mailbox;
         let shutdown = self.shutdown;
+        let (binding, _) = binding(config)?;
+        let open = || open(config, &mut SecretResolver::new(), shutdown);
 
-        let examine = ImapMailboxExamine::new(mailbox, Default::default());
-        pump(client, examine, shutdown)?;
+        retried_once(&mut self.opened, shutdown, open, |(app, endpoint)| {
+            let session = endpoint.session_mut();
+            let session = session.ok_or_else(|| anyhow!("The IMAP session is not open"))?;
 
-        let items =
-            MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Envelope]);
-        let opts = ImapMessageFetchOptions {
-            uid: true,
-            modifiers: Vec::new(),
-        };
-        // NOTE: leaves out the FETCH of any other message a server adds.
-        let fetch = ImapMessageFetchFirst::new(parsed, items, opts);
-        let items = pump(client, fetch, shutdown)?;
-
-        Ok(summarize(items.into_inner()))
+            app.modules.net.forget_silence();
+            let read = app.run(|io| envelope(io, &binding, session, mailbox, parsed));
+            read.map_err(|err| labelled(err, app.modules.net.silent()))
+        })
     }
 }
 
-/// Runs one coroutine over the resolver's connection, checking the
-/// shutdown flag between reads.
-///
-/// What the client's own runner does, minus the part where a silent
-/// server holds the thread for as long as the transport allows: here a
-/// read deadline expires into another look at the flag, and a request
-/// unanswered for [`read::SILENCE`] fails.
-fn pump<C, T, E>(
-    client: &mut ImapClientStd,
-    mut coroutine: C,
-    shutdown: &Arc<AtomicBool>,
-) -> Result<T>
-where
-    C: ImapCoroutine<Yield = ImapYield, Return = Result<T, E>>,
-    E: Into<ImapClientError>,
-{
-    let mut buf = [0u8; READ_BUF];
-    let mut arg: Option<Vec<u8>> = None;
+/// Reads the envelope of `uid` in `mailbox` on `session`, the name of a
+/// role read off the listing by `binding` as the watch reads it, leaving
+/// out the FETCH of any other message a server adds.
+async fn envelope<V: ImapRunIo>(
+    io: Io<V>,
+    binding: &ImapPimConfig,
+    session: &mut ImapSession,
+    mailbox: &str,
+    uid: NonZeroU32,
+) -> Result<ItemSummary> {
+    let resolved = binding.mailbox_resolve(io, session, mailbox).await;
+    let mailbox = Mailbox::try_from(resolved.map_err(error::pim)?)
+        .map_err(|err| anyhow!("Invalid mailbox name `{mailbox}`: {err}"))?;
 
-    loop {
-        match coroutine.resume(&mut client.fragmentizer, arg.take().as_deref()) {
-            ImapCoroutineState::Yielded(ImapYield::WantsRead) => {
-                arg = Some(read::bytes(&mut client.stream, &mut buf, shutdown)?);
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsWrite(bytes)) => {
-                client.stream.write_all(&bytes).context("write failed")?;
-            }
-            ImapCoroutineState::Yielded(ImapYield::WantsTag) => {
-                let tag = client.tags.generate();
-                arg = Some(tag.as_ref().as_bytes().to_vec());
-            }
-            ImapCoroutineState::Complete(Ok(value)) => return Ok(value),
-            ImapCoroutineState::Complete(Err(err)) => {
-                let err: ImapClientError = err.into();
-                return Err(err.into());
-            }
-        }
-    }
+    let handle = session.handle;
+    session.selected = None;
+    let examine = imap_mailbox_examine(io, handle, mailbox, Default::default());
+    session.run(examine).await?;
+
+    let items =
+        MacroOrMessageDataItemNames::MessageDataItemNames(vec![MessageDataItemName::Envelope]);
+    let opts = ImapMessageFetchOptions {
+        uid: true,
+        modifiers: Vec::new(),
+    };
+
+    let fetch = imap_message_fetch_first(io, handle, uid, items, opts);
+    let items = session.run(fetch).await?;
+
+    Ok(summarize(items.into_inner()))
 }
 
 /// Folds a FETCH response into what the hook templates expose.
@@ -511,9 +458,7 @@ fn nstring(value: &NString<'static>) -> Option<String> {
 pub fn parse_server(server: &str) -> Result<Url> {
     match Url::parse(server) {
         Ok(url) => Ok(url),
-        Err(url::ParseError::RelativeUrlWithoutBase) => {
-            Ok(Url::parse(&format!("imaps://{server}"))?)
-        }
+        Err(ParseError::RelativeUrlWithoutBase) => Ok(Url::parse(&format!("imaps://{server}"))?),
         Err(err) => Err(err.into()),
     }
 }
@@ -539,305 +484,139 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        cell::{Cell, RefCell},
-        io::{BufRead, BufReader},
-        net::{TcpListener, TcpStream},
-        sync::mpsc,
-        thread,
-    };
+    use std::{collections::VecDeque, pin::pin};
 
-    use io_imap::types::envelope::Envelope;
+    use anyhow::Error;
+    use io_free::{
+        buffer::{Handle, ReadBuffer},
+        pump::{Pump, PumpState},
+    };
+    use io_imap::{
+        coroutine::{IMAP_TAG_LEN, Imap, ImapOutput, ImapYield},
+        types::envelope::Envelope,
+    };
+    use io_net::{NetAnswer, NetOutput, NetYield};
+    use io_pim::sasl::PimSasl;
     use pimalaya_cli::error::{ErrorReport, with_code};
+    use serde_json::to_value;
     use toml::from_str;
 
-    use crate::imap::*;
+    use crate::{error::code, imap::*};
 
-    /// Starts a server with no QRESYNC taking one connection per entry
-    /// of `sessions`, a UIDVALIDITY and the UIDs it lists. Each answers
-    /// one read of the mailbox, then closes on the next.
-    fn serve(sessions: Vec<(u32, Vec<u32>)>) -> ImapConfig {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            for (uid_validity, uids) in sessions {
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
-
-                session(stream, uid_validity, &uids);
-            }
-        });
-
-        from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
-        ))
-        .unwrap()
-    }
-
-    fn session(mut stream: TcpStream, uid_validity: u32, uids: &[u32]) {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut examined = false;
-
-        stream
-            .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-            .unwrap();
+    /// Runs `coroutine` by hand, as a host would: the tags drawn `A1`,
+    /// `A2` and so on, each read answered with the next of `replies`, then
+    /// with the end of the stream. Its output and what it wrote.
+    fn pump<F: Future>(coroutine: F, replies: Vec<&'static [u8]>) -> (F::Output, String) {
+        let mut replies = VecDeque::from(replies);
+        let mut written = Vec::new();
+        let mut tags = 0u64;
+        let coroutine = pin!(coroutine);
+        let mut buffer = ReadBuffer::new(1024, 64 * 1024);
+        let mut pump = Pump::<Imap, _, _>::new(coroutine, &mut buffer);
 
         loop {
-            let mut line = String::new();
-
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                return;
-            }
-
-            let mut words = line.split_whitespace();
-            let tag = words.next().unwrap_or_default();
-
-            let data = match words.next().unwrap_or_default() {
-                "EXAMINE" if examined => return,
-                "EXAMINE" => {
-                    examined = true;
-                    let exists = uids.len();
-                    format!("* {exists} EXISTS\r\n* OK [UIDVALIDITY {uid_validity}] valid\r\n")
+            let (request, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => {
+                    break (output, String::from_utf8(written).unwrap());
                 }
-                "UID" => uids
-                    .iter()
-                    .enumerate()
-                    .map(|(seq, uid)| format!("* {} FETCH (UID {uid} FLAGS ())\r\n", seq + 1))
-                    .collect(),
-                _ => String::new(),
             };
 
-            let answer = format!("{data}{tag} OK done\r\n");
-            stream.write_all(answer.as_bytes()).unwrap();
+            match request {
+                ImapYield::Random(len) if len == IMAP_TAG_LEN => {
+                    tags += 1;
+                    let bytes = Ok(tags.to_be_bytes().to_vec());
+                    answer.reply(ImapOutput::Random(bytes));
+                }
+                ImapYield::Random(len) => {
+                    let bytes = Ok((0..len).map(|n| n as u8).collect());
+                    answer.reply(ImapOutput::Random(bytes));
+                }
+                ImapYield::Net(NetYield::Write(params)) => {
+                    written.extend_from_slice(&params.bytes);
+                    answer.reply(ImapOutput::Net(NetOutput::Write(Ok(()))));
+                }
+                ImapYield::Net(NetYield::Read(params)) => match replies.pop_front() {
+                    Some(chunk) => {
+                        let spare = answer.spare(params.handle).expect("read buffer full");
+                        spare[..chunk.len()].copy_from_slice(chunk);
+                        answer.filled(params.handle, chunk.len());
+                    }
+                    None => answer.filled(params.handle, 0),
+                },
+                ImapYield::Net(_) => panic!("unexpected network request"),
+            }
         }
     }
 
-    /// Runs one polling watch until its first event, answering what it
-    /// ended on, the events it reported, and how many of them came before
-    /// the session was reported open, `None` when it never was.
-    fn poll(
-        config: &ImapConfig,
-        resume: &mut Option<ImapMailboxWatchState>,
-    ) -> (Result<()>, Vec<WatchEvent>, Option<usize>) {
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let events = RefCell::new(Vec::new());
-        let opened = Cell::new(None);
-        let interval = Some(Duration::from_millis(10));
+    /// The failure of an EXAMINE of INBOX the server refused with
+    /// `refusal`, as io-imap's client gives it.
+    fn refused(refusal: &'static [u8]) -> Error {
+        let io = Io::<Imap>::new();
+        let examine = imap_mailbox_examine(io, Handle(0), Mailbox::Inbox, Default::default());
+        let (examined, _) = pump(examine, vec![refusal]);
+        let err = examined.expect_err("the examine failed");
 
-        let on_open = || opened.set(Some(events.borrow().len()));
-        let on_event = |event, _| {
-            events.borrow_mut().push(event);
-            shutdown.store(true, Ordering::SeqCst);
-        };
-        let result = watch_poll(
-            config, "INBOX", interval, resume, &shutdown, on_open, on_event,
-        );
-
-        (result, events.into_inner(), opened.get())
+        Error::from(ImapClientError::from(err)).context("Cannot resolve the envelope")
     }
 
+    /// The failure carries the code, and so does the failure object a
+    /// command failing with it prints.
     #[test]
-    fn a_watch_reopened_after_a_lost_connection_reports_what_moved_meanwhile() {
-        let config = serve(vec![(1, vec![1]), (1, vec![1, 2])]);
-        let mut resume = None;
+    fn a_refusal_naming_noperm_is_permission_denied() {
+        let err = refused(b"A1 NO [NOPERM] refused\r\n");
+        assert_eq!(Some(ErrorCode::PermissionDenied), code(&err), "{err:#}");
 
-        let (lost, events, _) = poll(&config, &mut resume);
-        assert!(lost.is_err());
-        assert!(events.is_empty(), "got {events:?}");
-        assert!(resume.is_some());
-
-        let (_, events, opened) = poll(&config, &mut resume);
-        assert_eq!(Some(0), opened, "the session opens before it reports");
-        assert_eq!(
-            vec![WatchEvent::ItemAdded {
-                domain: WatchDomain::Message,
-                id: String::from("2"),
-            }],
-            events
-        );
-    }
-
-    #[test]
-    fn a_mailbox_recreated_meanwhile_takes_a_new_baseline() {
-        let config = serve(vec![(1, vec![1]), (2, vec![1, 2])]);
-        let mut resume = None;
-
-        let (lost, _, _) = poll(&config, &mut resume);
-        assert!(lost.is_err());
-        assert!(resume.is_some());
-
-        let (refused, events, _) = poll(&config, &mut resume);
-        assert!(refused.is_err());
-        assert!(events.is_empty(), "got {events:?}");
-        assert!(resume.is_none());
-    }
-
-    /// Starts a server refusing every authentication, taking one
-    /// connection.
-    fn refuse_auth() -> ImapConfig {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            let Ok((mut stream, _)) = listener.accept() else {
-                return;
-            };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-            stream
-                .write_all(b"* OK [CAPABILITY IMAP4rev1 AUTH=PLAIN] ready\r\n")
-                .unwrap();
-
-            loop {
-                let mut line = String::new();
-
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    return;
-                }
-
-                let mut words = line.split_whitespace();
-                let tag = words.next().unwrap_or_default();
-                let answer = match words.next().unwrap_or_default() {
-                    "AUTHENTICATE" | "LOGIN" => {
-                        format!("{tag} NO [AUTHENTICATIONFAILED] refused\r\n")
-                    }
-                    _ => format!("{tag} OK done\r\n"),
-                };
-
-                if stream.write_all(answer.as_bytes()).is_err() {
-                    return;
-                }
-            }
-        });
-
-        from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n\
-             sasl.plain.username = \"alice\"\n\
-             sasl.plain.password.raw = \"wrong\"\n"
-        ))
-        .unwrap()
-    }
-
-    /// A session the server refuses to authenticate is never reported
-    /// open, only lost.
-    #[test]
-    fn a_refused_authentication_never_opens_the_session() {
-        let config = refuse_auth();
-
-        let (result, events, opened) = poll(&config, &mut None);
-        assert!(result.is_err());
-        assert!(events.is_empty(), "got {events:?}");
-        assert_eq!(None, opened);
-    }
-
-    /// Starts a server refusing every EXAMINE with the response code
-    /// `code`, or answering none when `None`, taking any number of
-    /// connections.
-    fn refuse(code: Option<&'static str>) -> ImapConfig {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        thread::spawn(move || {
-            for stream in listener.incoming() {
-                let Ok(mut stream) = stream else { return };
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-
-                stream
-                    .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-                    .unwrap();
-
-                loop {
-                    let mut line = String::new();
-
-                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                        break;
-                    }
-
-                    let mut words = line.split_whitespace();
-                    let tag = words.next().unwrap_or_default();
-                    let answer = match (words.next().unwrap_or_default(), code) {
-                        ("EXAMINE", Some(code)) => format!("{tag} NO [{code}] refused\r\n"),
-                        ("EXAMINE", None) => continue,
-                        _ => format!("{tag} OK done\r\n"),
-                    };
-
-                    if stream.write_all(answer.as_bytes()).is_err() {
-                        break;
-                    }
-                }
-            }
-        });
-
-        from_str(&format!(
-            "mailbox = \"INBOX\"\nserver = \"imap://{addr}\"\n"
-        ))
-        .unwrap()
-    }
-
-    /// The watch's failure carries the code, and so does the failure
-    /// object a command failing with it prints.
-    #[test]
-    fn a_watch_refused_with_noperm_is_permission_denied() {
-        let config = refuse(Some("NOPERM"));
-
-        let (result, _, _) = poll(&config, &mut None);
-        let err = result.unwrap_err();
-        assert_eq!(
-            Some(ErrorCode::PermissionDenied),
-            crate::error::code(&err),
-            "{err:#}"
-        );
-
-        let report = ErrorReport::<ErrorCode>::from(with_code(err, crate::error::code));
-        let report = serde_json::to_value(&report).unwrap();
+        let report = ErrorReport::<ErrorCode>::from(with_code(err, code));
+        let report = to_value(&report).unwrap();
         assert_eq!("permission-denied", report["code"], "{report}");
     }
 
-    /// A mailbox the server refuses to examine fails the watch before it
-    /// is ever reported open, a missing one coded so.
+    /// A mailbox the server says does not exist is the mailbox not
+    /// found.
     #[test]
-    fn a_refused_examine_never_opens_the_session() {
-        let config = refuse(Some("NONEXISTENT"));
-
-        let (result, events, opened) = poll(&config, &mut None);
-        let err = result.unwrap_err();
-        let code = crate::error::code(&err);
-        assert_eq!(Some(ErrorCode::MailboxNotFound), code, "{err:#}");
-        assert!(events.is_empty(), "got {events:?}");
-        assert_eq!(None, opened);
+    fn a_refusal_naming_nonexistent_is_mailbox_not_found() {
+        let err = refused(b"A1 NO [NONEXISTENT] no such mailbox\r\n");
+        assert_eq!(Some(ErrorCode::MailboxNotFound), code(&err), "{err:#}");
     }
 
-    /// The resolver's own connection keeps the server's refusal typed.
     #[test]
-    fn a_resolve_refused_with_overquota_is_quota_exceeded() {
-        let config = refuse(Some("OVERQUOTA"));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
+    fn a_refusal_naming_overquota_is_quota_exceeded() {
+        let err = refused(b"A1 NO [OVERQUOTA] refused\r\n");
+        assert_eq!(Some(ErrorCode::QuotaExceeded), code(&err), "{err:#}");
+    }
 
-        let err = resolver.summary("1").unwrap_err();
-        assert_eq!(
-            Some(ErrorCode::QuotaExceeded),
-            crate::error::code(&err),
-            "{err:#}"
+    /// A refusal naming no code carillon knows carries none.
+    #[test]
+    fn a_refusal_naming_another_code_carries_none() {
+        let err = refused(b"A1 NO [ALERT] go away\r\n");
+        assert_eq!(None, code(&err), "{err:#}");
+    }
+
+    /// A mailbox named by its role is the one the watch watches, the
+    /// mailbox the listing gives that role, so its messages have an
+    /// envelope.
+    #[test]
+    fn an_envelope_is_read_in_the_mailbox_of_a_role() {
+        let config = "mailbox = \"Sent\"\nserver = \"imap://localhost\"\n";
+        let (binding, _) = binding(&from_str(config).unwrap()).unwrap();
+        let mut session = ImapSession::new(Handle(0));
+        let uid = NonZeroU32::new(7).unwrap();
+
+        let replies: Vec<&[u8]> = vec![
+            b"* LIST (\\Sent) \"/\" \"Sent Items\"\r\nA1 OK LIST completed\r\n",
+            b"* 1 EXISTS\r\nA2 OK [READ-ONLY] EXAMINE completed\r\n",
+            b"* 1 FETCH (UID 7 ENVELOPE (NIL \"hi\" NIL NIL NIL NIL NIL NIL NIL NIL))\r\n\
+              A3 OK FETCH completed\r\n",
+        ];
+        let read = envelope(Io::<Imap>::new(), &binding, &mut session, "Sent", uid);
+        let (read, written) = pump(read, replies);
+
+        assert_eq!(Some("hi"), read.unwrap().subject.as_deref());
+        assert!(
+            written.contains("A2 EXAMINE \"Sent Items\"\r\n"),
+            "{written}"
         );
-    }
-
-    #[test]
-    fn a_resolve_the_server_never_answers_fails() {
-        let config = refuse(None);
-        let (sent, got) = mpsc::channel();
-
-        thread::spawn(move || {
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let mut resolver = Resolver::new(&config, "INBOX", &shutdown);
-            let summary = resolver.summary("1").map(|_| ());
-            sent.send(summary).unwrap();
-        });
-
-        let err = got.recv_timeout(read::SILENCE * 5).unwrap().unwrap_err();
-        assert!(format!("{err:#}").contains("sent nothing"), "{err:#}");
     }
 
     /// An envelope address of `name`, `mailbox` and `host`.
@@ -874,21 +653,26 @@ mod tests {
     }
 
     /// IMAP flags reach a hook under the names JMAP and Maildir give
-    /// them, `$flag` reading `Seen` rather than `\Seen`.
+    /// them, `$flag` reading `Seen` rather than `\Seen`, as io-imap's
+    /// binding spells them.
     #[test]
-    fn a_flag_delta_is_reported_under_the_shared_names() {
-        let flags = vec![
-            Flag::Seen,
-            Flag::Answered,
-            Flag::Flagged,
-            Flag::Deleted,
-            Flag::Draft,
-            Flag::try_from("$Forwarded").unwrap(),
-            Flag::try_from("$Junk").unwrap(),
+    fn a_flag_change_is_reported_under_the_shared_names() {
+        let raws = [
+            "\\Seen",
+            "\\Answered",
+            "\\Flagged",
+            "\\Deleted",
+            "\\Draft",
+            "$Forwarded",
+            "$Junk",
         ];
-        let uid = NonZeroU32::new(7).unwrap();
+        let flags = raws.map(PimFlag::from_raw).to_vec();
+        let change = PimChange::FlagsAdded {
+            id: String::from("7"),
+            flags,
+        };
 
-        let named: BTreeSet<String> = translate(ImapMailboxWatchEvent::FlagsAdded { uid, flags })
+        let named: BTreeSet<String> = translate(change)
             .into_iter()
             .map(|event| match event {
                 WatchEvent::FlagAdded { flag, .. } => flag,
@@ -900,5 +684,35 @@ mod tests {
             "Answered", "Deleted", "Draft", "Flagged", "Passed", "Seen", "$Junk",
         ];
         assert_eq!(BTreeSet::from(shared.map(String::from)), named);
+    }
+
+    /// A block's SASL secret reaches the binding and its IDLE timeout the
+    /// watch, and a mechanism over a socket naming no host is refused as
+    /// before.
+    #[test]
+    fn a_block_translates_into_the_binding() {
+        let config: ImapConfig = from_str(
+            "mailbox = \"INBOX\"\nserver = \"imap://localhost:1143\"\n\
+             sasl.plain.authcid = \"alice\"\nsasl.plain.passwd.raw = \"secret\"\n\
+             watch.idle.timeout = \"5m\"\n",
+        )
+        .unwrap();
+        let (translated, secret) = binding(&config).unwrap();
+        assert!(matches!(secret, Some(Secret::Raw(_))));
+        assert_eq!(Some(Duration::from_secs(300)), idle_timeout(&config));
+        assert!(
+            matches!(translated.sasl, Some(PimSasl::Plain { ref authcid, .. }) if authcid == "alice")
+        );
+
+        let config: ImapConfig = from_str(
+            "mailbox = \"INBOX\"\nserver = \"unix:///run/imap.sock\"\n\
+             sasl.plain.authcid = \"alice\"\nsasl.plain.passwd.raw = \"secret\"\n",
+        )
+        .unwrap();
+        let Err(err) = binding(&config) else {
+            panic!("a mechanism over a socket was translated");
+        };
+        let err = err.to_string();
+        assert!(err.contains("Cannot derive host"), "{err}");
     }
 }

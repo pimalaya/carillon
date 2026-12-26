@@ -10,17 +10,16 @@ use io_imap::types::{
     IntoStatic,
     core::{IString, NString},
 };
-use io_sasl::{
-    login::SaslLoginCreds, mechanism::Sasl, rfc4505::anonymous::SaslAnonymousCreds,
-    rfc4616::plain::SaslPlainCreds, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds,
-    rfc7628::oauthbearer::SaslOauthbearerCreds, xoauth2::SaslXoauth2Creds,
-};
+use io_pim::sasl::PimSasl;
 use log::warn;
-use pimalaya_config::secret::{Secret, SecretResolver};
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    secret::Secret,
+};
 use serde::Deserialize;
 
 use crate::{
-    config::{FlagHook, Hook, ItemHook, PollWatchConfig, proxy::ProxyConfig, tls::TlsConfig},
+    config::{FlagHook, Hook, ItemHook, PollWatchConfig},
     event::WatchEvent,
     hook::{self, HookCollection, Vocabulary},
 };
@@ -162,7 +161,7 @@ pub struct SaslAnonymousConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslLoginConfig {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub password: Secret,
 }
@@ -171,7 +170,7 @@ pub struct SaslLoginConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslPlainConfig {
     pub authzid: Option<String>,
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     #[serde(alias = "username")]
     pub authcid: String,
     #[serde(alias = "password")]
@@ -181,7 +180,7 @@ pub struct SaslPlainConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslOauthbearerConfig {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub token: Secret,
 }
@@ -189,7 +188,7 @@ pub struct SaslOauthbearerConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslXoauth2Config {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub token: Secret,
 }
@@ -197,54 +196,32 @@ pub struct SaslXoauth2Config {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslScramSha256Config {
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub username: String,
     pub password: Secret,
 }
 
 impl SaslConfig {
-    /// Resolves the SASL config into a runtime [`Sasl`].
+    /// The mechanism io-pim's bindings take, and the source of its
+    /// password or token, none for ANONYMOUS.
     ///
-    /// `host` and `port` come from the live server URL, and only
-    /// OAUTHBEARER uses them, echoed in its GS2 header. `resolver` spawns
-    /// each distinct credential command once.
-    pub fn try_into_sasl(
-        self,
-        host: impl ToString,
-        port: u16,
-        resolver: &mut SecretResolver,
-    ) -> Result<Sasl> {
-        Ok(match self {
-            SaslConfig::Anonymous(c) => Sasl::Anonymous(SaslAnonymousCreds { message: c.message }),
-            SaslConfig::Login(c) => Sasl::Login(SaslLoginCreds {
-                username: c.username,
-                password: resolver.resolve(c.password)?,
-            }),
-            SaslConfig::Plain(c) => Sasl::Plain(SaslPlainCreds {
-                authzid: c.authzid,
-                authcid: c.authcid,
-                passwd: resolver.resolve(c.passwd)?,
-            }),
-            SaslConfig::Oauthbearer(c) => Sasl::Oauthbearer(SaslOauthbearerCreds {
-                username: c.username,
-                host: host.to_string(),
-                port,
-                token: resolver.resolve(c.token)?,
-            }),
-            SaslConfig::Xoauth2(c) => Sasl::Xoauth2(SaslXoauth2Creds {
-                username: c.username,
-                token: resolver.resolve(c.token)?,
-            }),
-            // NOTE: an empty nonce means "draw one for me": the client
-            // fills it before the exchange, an I/O-free coroutine having
-            // no way to generate randomness.
-            SaslConfig::ScramSha256(c) => Sasl::ScramSha256(SaslScramCreds {
-                username: c.username,
-                password: resolver.resolve(c.password)?,
-                nonce: Vec::new(),
-                channel_binding: SaslGs2ChannelBinding::Unsupported,
-            }),
-        })
+    /// A SCRAM client nonce is drawn by io-imap for each session from the
+    /// catalogue's random module.
+    pub fn to_pim(&self) -> (PimSasl, Option<Secret>) {
+        match self.clone() {
+            Self::Anonymous(c) => (PimSasl::Anonymous(c.message), None),
+            Self::Login(c) => (PimSasl::Login(c.username), Some(c.password)),
+            Self::Plain(c) => {
+                let sasl = PimSasl::Plain {
+                    authzid: c.authzid,
+                    authcid: c.authcid,
+                };
+                (sasl, Some(c.passwd))
+            }
+            Self::Oauthbearer(c) => (PimSasl::Oauthbearer(c.username), Some(c.token)),
+            Self::Xoauth2(c) => (PimSasl::Xoauth2(c.username), Some(c.token)),
+            Self::ScramSha256(c) => (PimSasl::ScramSha256(c.username), Some(c.password)),
+        }
     }
 }
 

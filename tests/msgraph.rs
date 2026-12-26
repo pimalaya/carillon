@@ -2,7 +2,7 @@
 //! the Pimalaya test mailbox. Ignored by default.
 //!
 //! Each watches one throwaway folder or calendar and checks every hook a
-//! change to it should fire (see tests/common). Every resource a run
+//! change to it should fire (see the `live` module). Every resource a run
 //! creates is named `carillon-live-<millis>` and deleted however the run
 //! ends. Run with the app registration's client secret (the app needs
 //! `Mail.ReadWrite`, `Contacts.ReadWrite` and `Calendars.ReadWrite`):
@@ -14,10 +14,8 @@
 
 #![cfg(feature = "msgraph")]
 
-mod common;
-
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions},
+    client::{MsgraphRun, MsgraphSession},
     field::MsgraphField,
     rest::users::{
         calendars::MsgraphCalendar,
@@ -29,15 +27,17 @@ use io_msgraph::v1::{
     },
 };
 
-use crate::common::*;
+use crate::live::*;
 
 /// Opens a Graph client on the test mailbox.
-fn connect(token: &str) -> MsgraphClientStd {
-    let options = MsgraphClientStdConnectOptions {
-        user_id: msgraph_user(),
-        ..Default::default()
-    };
-    MsgraphClientStd::connect(token, options).expect("connect to Graph")
+fn connect(token: &str) -> Live<MsgraphSession> {
+    let mut session = MsgraphSession::new(format!("Bearer {token}").into());
+    session.user_id = msgraph_user();
+
+    Live {
+        app: app(),
+        session,
+    }
 }
 
 /// The `msgraph` block watching `key` = `id` on the test mailbox.
@@ -56,11 +56,16 @@ fn block(key: &str, id: &str) -> String {
 fn a_graph_mail_folder_fires_its_hooks() {
     let token = msgraph_token();
     let tag = tag();
-    let folder = connect(&token)
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: tag.clone(),
-            ..Default::default()
-        })
+    let mut client = connect(&token);
+    let folder = client
+        .app
+        .msgraph_mail_folder_create(
+            &mut client.session,
+            &MsgraphMailFolder {
+                display_name: tag.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the folder")
         .response
         .id;
@@ -81,7 +86,12 @@ fn a_graph_mail_folder_fires_its_hooks() {
 
             let mut client = connect(&token);
             let message = client
-                .message_create_mime(Some(&folder), message(&tag, &msgraph_user()).as_bytes())
+                .app
+                .msgraph_message_create_mime(
+                    &mut client.session,
+                    Some(&folder),
+                    message(&tag, &msgraph_user()).as_bytes(),
+                )
                 .expect("file the message")
                 .response
                 .id;
@@ -94,19 +104,28 @@ fn a_graph_mail_folder_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .message_update(&message, &edit)
+                .app
+                .msgraph_message_update(&mut client.session, &message, &edit)
                 .expect("edit the draft");
             watcher.wait_for("on-message-change", "the edit fires");
 
             let attachment = client
-                .attachment_create(&message, "note.txt", b"carillon", Some("text/plain"))
+                .app
+                .msgraph_attachment_create(
+                    &mut client.session,
+                    &message,
+                    "note.txt",
+                    b"carillon",
+                    Some("text/plain"),
+                )
                 .expect("attach a file to the draft")
                 .response
                 .id;
             watcher.wait_for("on-message-change", "the attachment fires");
 
             client
-                .attachment_delete(&message, &attachment)
+                .app
+                .msgraph_attachment_delete(&mut client.session, &message, &attachment)
                 .expect("detach the file");
             watcher.wait_for("on-message-change", "the detachment fires");
 
@@ -118,7 +137,8 @@ fn a_graph_mail_folder_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .message_update(&message, &unread)
+                .app
+                .msgraph_message_update(&mut client.session, &message, &unread)
                 .expect("mark the message unread");
             watcher.settle();
 
@@ -130,7 +150,8 @@ fn a_graph_mail_folder_fires_its_hooks() {
                 ..Default::default()
             };
             client
-                .message_update(&message, &patch)
+                .app
+                .msgraph_message_update(&mut client.session, &message, &patch)
                 .expect("read and flag the message");
 
             let first = watcher.wait_for("on-flag-add", "a flag fires");
@@ -139,11 +160,18 @@ fn a_graph_mail_folder_fires_its_hooks() {
             assert!(both.contains("Seen"), "read is Seen: {both}");
             assert!(both.contains("Flagged"), "a follow-up is Flagged: {both}");
 
-            client.message_delete(&message).expect("delete the message");
+            client
+                .app
+                .msgraph_message_delete(&mut client.session, &message)
+                .expect("delete the message");
             watcher.wait_for("on-message-remove", "the removal fires");
         },
         || {
-            if let Err(err) = connect(&token).mail_folder_delete(&folder) {
+            let mut client = connect(&token);
+            if let Err(err) = client
+                .app
+                .msgraph_mail_folder_delete(&mut client.session, &folder)
+            {
                 eprintln!("WARNING: leftover folder {tag}: {err:?}");
             }
         },
@@ -157,11 +185,16 @@ fn a_graph_mail_folder_fires_its_hooks() {
 fn a_graph_contact_folder_fires_its_hooks() {
     let token = msgraph_token();
     let tag = tag();
-    let folder = connect(&token)
-        .contact_folder_create(&MsgraphContactFolder {
-            display_name: tag.clone(),
-            ..Default::default()
-        })
+    let mut client = connect(&token);
+    let folder = client
+        .app
+        .msgraph_contact_folder_create(
+            &mut client.session,
+            &MsgraphContactFolder {
+                display_name: tag.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the contact folder")
         .response
         .id;
@@ -177,7 +210,9 @@ fn a_graph_contact_folder_fires_its_hooks() {
 
             let mut client = connect(&token);
             let contact = client
-                .contact_create(
+                .app
+                .msgraph_contact_create(
+                    &mut client.session,
                     Some(&folder),
                     &MsgraphContact {
                         given_name: MsgraphField::Set(tag.clone()),
@@ -190,7 +225,9 @@ fn a_graph_contact_folder_fires_its_hooks() {
             watcher.wait_for("on-card-add", "the arrival fires");
 
             client
-                .contact_update(
+                .app
+                .msgraph_contact_update(
+                    &mut client.session,
                     &contact,
                     &MsgraphContact {
                         surname: MsgraphField::Set(String::from("Edited")),
@@ -200,11 +237,18 @@ fn a_graph_contact_folder_fires_its_hooks() {
                 .expect("edit the contact");
             watcher.wait_for("on-card-change", "the edit fires");
 
-            client.contact_delete(&contact).expect("delete the contact");
+            client
+                .app
+                .msgraph_contact_delete(&mut client.session, &contact)
+                .expect("delete the contact");
             watcher.wait_for("on-card-remove", "the removal fires");
         },
         || {
-            if let Err(err) = connect(&token).contact_folder_delete(&folder) {
+            let mut client = connect(&token);
+            if let Err(err) = client
+                .app
+                .msgraph_contact_folder_delete(&mut client.session, &folder)
+            {
                 eprintln!("WARNING: leftover contact folder {tag}: {err:?}");
             }
         },
@@ -218,11 +262,16 @@ fn a_graph_contact_folder_fires_its_hooks() {
 fn a_graph_calendar_fires_its_hooks() {
     let token = msgraph_token();
     let tag = tag();
-    let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag.clone()),
-            ..Default::default()
-        })
+    let mut client = connect(&token);
+    let calendar = client
+        .app
+        .msgraph_calendar_create(
+            &mut client.session,
+            &MsgraphCalendar {
+                name: MsgraphField::Set(tag.clone()),
+                ..Default::default()
+            },
+        )
         .expect("create the calendar")
         .response
         .id;
@@ -246,7 +295,9 @@ fn a_graph_calendar_fires_its_hooks() {
 
             let mut client = connect(&token);
             let event = client
-                .event_create(
+                .app
+                .msgraph_event_create(
+                    &mut client.session,
                     Some(&calendar),
                     &MsgraphEvent {
                         subject: MsgraphField::Set(tag.clone()),
@@ -261,7 +312,9 @@ fn a_graph_calendar_fires_its_hooks() {
             watcher.wait_for("on-event-add", "the arrival fires");
 
             client
-                .event_update(
+                .app
+                .msgraph_event_update(
+                    &mut client.session,
                     &event,
                     &MsgraphEvent {
                         subject: MsgraphField::Set(format!("{tag} edited")),
@@ -271,13 +324,331 @@ fn a_graph_calendar_fires_its_hooks() {
                 .expect("edit the event");
             watcher.wait_for("on-event-change", "the edit fires");
 
-            client.event_delete(&event).expect("delete the event");
+            client
+                .app
+                .msgraph_event_delete(&mut client.session, &event)
+                .expect("delete the event");
             watcher.wait_for("on-event-remove", "the removal fires");
         },
         || {
-            if let Err(err) = connect(&token).calendar_delete(&calendar) {
+            let mut client = connect(&token);
+            if let Err(err) = client
+                .app
+                .msgraph_calendar_delete(&mut client.session, &calendar)
+            {
                 eprintln!("WARNING: leftover calendar {tag}: {err:?}");
             }
         },
     );
+}
+
+/// What the live tests run carillon with: a [`Watcher`], one `carillon
+/// watch` running in the background on a throwaway collection, its hooks
+/// appending to a file the test reads, and app-only Microsoft tokens
+/// minted from `MSGRAPH_TENANT_ID`, `MSGRAPH_CLIENT_ID` and
+/// `MSGRAPH_CLIENT_SECRET`, acting on `MSGRAPH_USER_ID`
+/// (`microsoft@pimalaya.onmicrosoft.com` by default). Each live suite
+/// holds its own copy: test binaries share no helper.
+mod live {
+    use std::{
+        borrow::Cow,
+        cell::Cell,
+        env, fs,
+        panic::{self, AssertUnwindSafe},
+        process::{Child, Command, Stdio},
+        sync::{Arc, LazyLock},
+        thread,
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    };
+
+    use io_free::app;
+    use io_net_std::view::NetView;
+    use io_oauth::{
+        client::{Oauth20Run, Oauth20Session},
+        rfc6749::client_credentials::*,
+    };
+    use secrecy::{ExposeSecret, SecretString};
+    use tempfile::{TempDir, tempdir};
+    use url::Url;
+
+    /// The Pimalaya test mailbox an app-only Graph token acts on by default.
+    const MSGRAPH_USER: &str = "microsoft@pimalaya.onmicrosoft.com";
+
+    /// The scope of an app-only Graph token: every permission the app holds.
+    const MSGRAPH_SCOPE: &str = "https://graph.microsoft.com/.default";
+
+    /// The account name every watcher's configuration declares.
+    const ACCOUNT: &str = "live";
+
+    /// The environment variable the configured token command prints.
+    const TOKEN_VAR: &str = "CARILLON_LIVE_TOKEN";
+
+    /// Seconds between two polls of a watcher, short to keep a run short.
+    const INTERVAL: u64 = 3;
+
+    /// How long the baseline, or a change reaching its hook, may take: the
+    /// providers acknowledge a write before every change feed shows it.
+    const SETTLE: Duration = Duration::from_secs(120);
+
+    /// The network settings the suites make their changes with: the default
+    /// TLS and the system's proxy.
+    static NET: LazyLock<Net> = LazyLock::new(|| Net(Arc::default()));
+
+    /// What [`App::new`] takes: the shared network settings.
+    struct Net(Arc<NetView>);
+
+    impl AsRef<Arc<NetView>> for Net {
+        fn as_ref(&self) -> &Arc<NetView> {
+            &self.0
+        }
+    }
+
+    app! {
+        net: io_net_std;
+        env: io_env_std;
+        time: io_time_std;
+    }
+
+    /// An app the suites run the protocol crates' commands on.
+    pub fn app() -> App<'static> {
+        App::new(&*NET)
+    }
+
+    /// The app of a suite's own session beside the `session` its protocol
+    /// crate's commands are lent.
+    pub struct Live<S> {
+        /// The app the commands run on.
+        pub app: App<'static>,
+        /// What the commands are lent.
+        pub session: S,
+    }
+
+    /// A name no earlier run used, for every resource a run creates.
+    pub fn tag() -> String {
+        let millis = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis();
+
+        format!("carillon-live-{millis}")
+    }
+
+    /// One `carillon watch` on the live account, killed when dropped.
+    pub struct Watcher {
+        dir: TempDir,
+        child: Child,
+        /// How many hook lines the test has already consumed.
+        seen: Cell<usize>,
+    }
+
+    impl Watcher {
+        /// Starts a watch on one collection of a bearer-only backend polled
+        /// every few seconds, its token read from the environment.
+        pub fn start(backend: &str, block: &str, hooks: &[&str], token: &str) -> Self {
+            let block = format!(
+                "{backend}.auth.token.command = \"printenv {TOKEN_VAR}\"\n\
+                 {backend}.watch.poll.interval = {INTERVAL}\n\
+                 {block}",
+            );
+
+            Self::start_with(backend, &block, hooks, token, 1)
+        }
+
+        /// Starts a watch on an account holding one `backend` block, made of
+        /// `block` and one hook per name in `hooks`, and waits until its
+        /// `collections` are read: what changes from there is news.
+        ///
+        /// `secret` is what `printenv CARILLON_LIVE_TOKEN` prints, for the
+        /// block's credential command to read. Each hook appends a line naming
+        /// itself, the item id, and the subject and flag where its event
+        /// carries them.
+        pub fn start_with(
+            backend: &str,
+            block: &str,
+            hooks: &[&str],
+            secret: &str,
+            collections: usize,
+        ) -> Self {
+            let dir = tempdir().unwrap();
+            let events = dir.path().join("events");
+
+            let hooks: String = hooks
+                .iter()
+                .map(|hook| {
+                    format!(
+                        "{backend}.hooks.{hook}.command = 'echo \"{hook} $id $subject $flag\" >> {}'\n",
+                        events.display(),
+                    )
+                })
+                .collect();
+            let config = format!("[accounts.{ACCOUNT}]\n{block}\n{hooks}");
+            fs::write(dir.path().join("config.toml"), config).unwrap();
+            fs::write(&events, "").unwrap();
+
+            let child = Command::new(env!("CARGO_BIN_EXE_carillon"))
+                .arg("-c")
+                .arg(dir.path().join("config.toml"))
+                .arg("--log-file")
+                .arg(dir.path().join("log"))
+                .args(["-a", ACCOUNT, "-b", backend, "watch"])
+                .env("RUST_LOG", "carillon=debug")
+                .env(TOKEN_VAR, secret)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .expect("spawn carillon");
+
+            let watcher = Self {
+                dir,
+                child,
+                seen: Cell::new(0),
+            };
+
+            // NOTE: each backend logs `watching <backend> …` once it holds the
+            // picture of a collection, the info line before it naming no
+            // backend first.
+            let armed = format!("watching {backend} ");
+            watcher.until("the watch reads its collections", || {
+                watcher.log().matches(&armed).count() >= collections
+            });
+
+            watcher
+        }
+
+        /// Waits for the next line `hook` appends, and hands it back.
+        ///
+        /// Lines are consumed in order, so a test waiting for an arrival,
+        /// then a flag, then a removal reads each after the one before.
+        pub fn wait_for(&self, hook: &str, what: &str) -> String {
+            let prefix = format!("{hook} ");
+            let mut found = None;
+
+            self.until(what, || {
+                let events = fs::read_to_string(self.dir.path().join("events")).unwrap();
+                let lines: Vec<&str> = events.lines().collect();
+                let next = lines
+                    .iter()
+                    .enumerate()
+                    .skip(self.seen.get())
+                    .find(|(_, line)| line.starts_with(&prefix));
+
+                match next {
+                    Some((index, line)) => {
+                        self.seen.set(index + 1);
+                        found = Some(line.to_string());
+                        true
+                    }
+                    None => false,
+                }
+            });
+
+            found.unwrap()
+        }
+
+        /// Lets a few polls run, so a change made just before is part of the
+        /// watch's picture before the next one is made.
+        pub fn settle(&self) {
+            thread::sleep(Duration::from_secs(INTERVAL * 3));
+        }
+
+        /// Polls `check` until it holds, failing with the watch's own log.
+        fn until(&self, what: &str, mut check: impl FnMut() -> bool) {
+            let deadline = Instant::now() + SETTLE;
+
+            while !check() {
+                if Instant::now() > deadline {
+                    let events = fs::read_to_string(self.dir.path().join("events")).unwrap();
+                    panic!(
+                        "timed out waiting until {what}\n--- hooks ---\n{events}\n--- log ---\n{}",
+                        self.log(),
+                    );
+                }
+
+                thread::sleep(Duration::from_millis(500));
+            }
+        }
+
+        /// The watch's log so far.
+        fn log(&self) -> String {
+            fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+        }
+    }
+
+    impl Drop for Watcher {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Runs `body`, then `cleanup` whichever way `body` went, and only then
+    /// re-raises a panic `body` may have raised, so a failed run leaves
+    /// nothing behind on the live account.
+    pub fn with_cleanup(body: impl FnOnce(), cleanup: impl FnOnce()) {
+        let outcome = panic::catch_unwind(AssertUnwindSafe(body));
+
+        if panic::catch_unwind(AssertUnwindSafe(cleanup)).is_err() {
+            eprintln!("WARNING: cleanup failed, the live account may hold leftovers");
+        }
+
+        if let Err(payload) = outcome {
+            panic::resume_unwind(payload);
+        }
+    }
+
+    /// The mailbox an app-only Graph token acts on.
+    pub fn msgraph_user() -> String {
+        env::var("MSGRAPH_USER_ID").unwrap_or_else(|_| String::from(MSGRAPH_USER))
+    }
+
+    /// An app-only Graph token, traded for the app's client secret (RFC 6749
+    /// section 4.4).
+    pub fn msgraph_token() -> String {
+        let var = |name: &str| {
+            env::var(name).unwrap_or_else(|_| {
+                panic!(
+                    "set MSGRAPH_TENANT_ID, MSGRAPH_CLIENT_ID and MSGRAPH_CLIENT_SECRET \
+                     to mint a token ({name} is missing)"
+                )
+            })
+        };
+        let tenant = var("MSGRAPH_TENANT_ID");
+        let client_id = var("MSGRAPH_CLIENT_ID");
+
+        let token_uri: Url =
+            format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
+                .parse()
+                .expect("the token URI is a URL");
+        let mut session = Oauth20Session::new(token_uri, client_id.as_str());
+        session.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
+
+        let params = Oauth20ClientCredentialsRequestParams {
+            scope: [Cow::from(MSGRAPH_SCOPE)].into_iter().collect(),
+        };
+
+        match app()
+            .oauth20_client_credentials_request(&mut session, params)
+            .expect("request the token")
+        {
+            Ok(granted) => granted.access_token.expose_secret().to_owned(),
+            Err(err) => panic!("the token endpoint refused the client: {err:?}"),
+        }
+    }
+
+    /// An RFC 5322 message to `to`, whose subject and `Message-ID` carry
+    /// `tag`.
+    pub fn message(tag: &str, to: &str) -> String {
+        format!(
+            "From: Carillon <{to}>\r\n\
+             To: {to}\r\n\
+             Subject: {tag}\r\n\
+             Date: Thu, 01 Jan 2026 00:00:00 +0000\r\n\
+             Message-ID: <{tag}@pimalaya.org>\r\n\
+             MIME-Version: 1.0\r\n\
+             Content-Type: text/plain; charset=utf-8\r\n\
+             \r\n\
+             Sent by the carillon live tests.\r\n",
+        )
+    }
 }

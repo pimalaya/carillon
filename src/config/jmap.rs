@@ -6,15 +6,16 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use pimalaya_config::secret::Secret;
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    secret::Secret,
+};
 use serde::Deserialize;
 
 use crate::{
     config::{
         PollWatchConfig,
         domains::{DOMAINS, DomainsHookConfig, domain_collection, refuse_unwatched},
-        proxy::ProxyConfig,
-        tls::TlsConfig,
     },
     event::WatchDomain,
     hook::HookCollection,
@@ -76,7 +77,7 @@ pub enum JmapAuthConfig {
         token: Secret,
     },
     Basic {
-        #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+        #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
         username: String,
         password: Secret,
     },

@@ -19,7 +19,7 @@ pub struct MaildirConfig {
     /// The mailbox this account watches, resolved under `root` through
     /// io-maildir's store; `.` and `INBOX` both name the root itself.
     pub mailbox: String,
-    #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_path")]
+    #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
     pub root: PathBuf,
     /// How this account learns about a change. Unset polls.
     #[serde(default)]

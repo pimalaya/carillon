@@ -1,0 +1,3 @@
+"gmail.googleapis.com" "GET" "/gmail/v1/users/me/history?startHistoryId=10&labelId=INBOX"
+"gmail.googleapis.com" "GET" "/gmail/v1/users/me/labels"
+"gmail.googleapis.com" "GET" "/gmail/v1/users/me/profile"

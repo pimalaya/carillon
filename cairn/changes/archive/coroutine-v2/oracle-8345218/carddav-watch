@@ -1,0 +1,6 @@
+{"account":"a","backend":"carddav","collections":[{"name":"addressbook","value":"default"}],"event":"session-opened","method":"poll"}
+{"account":"a","change":{"domain":"card","id":"/book/alice/default/b.vcf","kind":"item-added"},"collection":{"name":"addressbook","value":"default"},"event":"changed"}
+{"account":"a","change":{"domain":"card","id":"/book/alice/default/a.vcf","kind":"item-changed"},"collection":{"name":"addressbook","value":"default"},"event":"changed"}
+{"account":"a","change":{"domain":"card","id":"/book/alice/default/a.vcf","kind":"item-removed"},"collection":{"name":"addressbook","value":"default"},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)

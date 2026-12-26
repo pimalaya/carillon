@@ -1,0 +1,2 @@
+{"accounts":[{"account":"a","backends":[{"backend":"caldav","code":"permission-denied","error":"<error>","ok":false,"tls":null}]}]}
+exit: Some(3)

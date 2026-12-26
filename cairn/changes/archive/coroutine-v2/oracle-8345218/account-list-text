@@ -1,0 +1,8 @@
+Error: Parse TOML config `<HOME>/config.toml` error
+
+Caused by:
+ - TOML parse error at line 8, column 1: missing field `mailbox`
+
+Suggestions:
+ - Run with --log-level to enable more verbose logs
+exit: Some(1)

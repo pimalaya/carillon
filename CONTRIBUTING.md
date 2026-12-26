@@ -18,7 +18,7 @@ Carillon owns no protocol code. It supervises watches, reads the configuration a
 - how a change is learned belongs to the protocol crate: [io-imap](https://github.com/pimalaya/io-imap) for the idle watch, [io-jmap](https://github.com/pimalaya/io-jmap) for the changes poll, [io-maildir](https://github.com/pimalaya/io-maildir) for the listing poll, [io-webdav](https://github.com/pimalaya/io-webdav) for the collection poll;
 - the configuration schema, the backend selection, the supervision and the hooks live here.
 
-The clap, printer and logger primitives come from [pimalaya/cli](https://github.com/pimalaya/cli), the TOML loader and the secret resolution from [pimalaya/config](https://github.com/pimalaya/config), and the TCP and TLS plumbing from [pimalaya/stream](https://github.com/pimalaya/stream).
+The clap, printer and logger primitives come from [pimalaya/cli](https://github.com/pimalaya/cli), the TOML loader, the secret resolution, the notifications and the TLS and proxy tables from [pimalaya/config](https://github.com/pimalaya/config), and the modules every coroutine runs on (network, TLS, proxy, files, environment, programs, randomness, notifications) from the std host crate of each domain ([pimalaya/io-net-std](https://github.com/pimalaya/io-net-std) and its siblings io-fs-std, io-env-std, io-process-std and io-random-std) and the notify host of the target ([pimalaya/io-notify-dbus](https://github.com/pimalaya/io-notify-dbus) on Linux and the BSDs, [pimalaya/io-notify-rust](https://github.com/pimalaya/io-notify-rust) on macOS and Windows), declared in one catalogue with [io-free](https://github.com/pimalaya/io-free)'s `app!` (src/app.rs).
 
 ## Feature matrix
 

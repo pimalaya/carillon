@@ -123,7 +123,7 @@ mod tests {
     use clap::ValueEnum;
     use toml::Table;
 
-    use super::Backend;
+    use crate::backend::Backend;
 
     /// Every backend is built by the cargo feature named as its block,
     /// which is the feature a build leaving it out names.

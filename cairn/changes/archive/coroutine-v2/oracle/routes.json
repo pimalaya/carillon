@@ -1,0 +1,18 @@
+[
+ {"host":"graph.microsoft.com","method":"GET","target":"/v1.0/me/mailFolders","body":{"value":[{"id":"M1","displayName":"Inbox"}]}},
+ {"host":"graph.microsoft.com","method":"GET","target":"/v1.0/me/mailFolders/M1/messages/delta?$deltatoken=D1","prefix":true,"body":{"value":[{"id":"B","changeKey":"k1","isRead":false}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/M1/messages/delta?$deltatoken=D2"}},
+ {"host":"graph.microsoft.com","method":"GET","target":"/v1.0/me/mailFolders/M1/messages/delta?$deltatoken=D2","prefix":true,"body":{"value":[],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/M1/messages/delta?$deltatoken=D2"}},
+ {"host":"graph.microsoft.com","method":"GET","target":"/v1.0/me/mailFolders/M1/messages/delta","prefix":true,"body":{"value":[{"id":"A","changeKey":"k1","isRead":true}],"@odata.deltaLink":"https://graph.microsoft.com/v1.0/me/mailFolders/M1/messages/delta?$deltatoken=D1"}},
+ {"host":"gmail.googleapis.com","method":"GET","target":"/gmail/v1/users/me/labels","body":{"labels":[{"id":"INBOX","name":"INBOX"}]}},
+ {"host":"gmail.googleapis.com","method":"GET","target":"/gmail/v1/users/me/profile","body":{"emailAddress":"a@example.org","historyId":"10"}},
+ {"host":"gmail.googleapis.com","method":"GET","target":"/gmail/v1/users/me/history?startHistoryId=10","prefix":true,"body":{"history":[{"id":"11","messagesAdded":[{"message":{"id":"M2","threadId":"M2","labelIds":["INBOX"]}}]}],"historyId":"11"}},
+ {"host":"gmail.googleapis.com","method":"GET","target":"/gmail/v1/users/me/history?startHistoryId=11","prefix":true,"body":{"historyId":"11"}},
+ {"host":"www.googleapis.com","method":"GET","target":"/calendar/v3/calendars/primary/events?maxResults=2500&syncToken=S1","prefix":true,"body":{"items":[{"id":"E2","etag":"\"1\"","status":"confirmed"}],"nextSyncToken":"S2"}},
+ {"host":"www.googleapis.com","method":"GET","target":"/calendar/v3/calendars/primary/events?maxResults=2500&syncToken=S2","prefix":true,"body":{"items":[],"nextSyncToken":"S2"}},
+ {"host":"www.googleapis.com","method":"GET","target":"/calendar/v3/calendars/primary/events?maxResults=2500","body":{"items":[{"id":"E1","etag":"\"1\"","status":"confirmed"}],"nextSyncToken":"S1"}},
+ {"host":"people.googleapis.com","method":"GET","target":"/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1000&requestSyncToken=true","body":{"connections":[{"resourceName":"people/c1","etag":"e1"}],"nextSyncToken":"P1"}},
+ {"host":"people.googleapis.com","method":"GET","target":"/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1000&requestSyncToken=true&syncToken=P1","body":{"connections":[{"resourceName":"people/c2","etag":"e1"}],"nextSyncToken":"P2"}},
+ {"host":"people.googleapis.com","method":"GET","target":"/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1000&requestSyncToken=true&syncToken=P2","body":{"nextSyncToken":"P2"}},
+ {"host":"www.googleapis.com","method":"GET","target":"/calendar/v3/calendars/primary/events?maxResults=1","body":{"items":[],"nextSyncToken":"S1"}},
+ {"host":"people.googleapis.com","method":"GET","target":"/v1/people/me/connections?personFields=memberships%2Cmetadata&pageSize=1","body":{"connections":[]}}
+]

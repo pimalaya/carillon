@@ -27,14 +27,21 @@
 //! vocabulary, though a reader taking no lock meets only a few of them.
 
 use std::fmt;
+#[cfg(endpoint)]
+use std::iter;
 
 use anyhow::Error;
+#[cfg(endpoint)]
+use anyhow::anyhow;
+#[cfg(endpoint)]
+use io_pim::error::{PimError, PimErrorCode};
 #[cfg(feature = "pimdir")]
 use io_pimdir::client::PimdirError;
 use pimalaya_cli::error::{CodedError, code_of, with_code};
 use pimalaya_config::toml::AccountError;
 use schemars::JsonSchema;
 use serde::Serialize;
+use serde_json::{Value, to_value};
 
 use crate::event::WatchDomain;
 
@@ -279,8 +286,8 @@ impl ErrorCode {
 /// The code in its serialised spelling, as a log line names it.
 impl fmt::Display for ErrorCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match serde_json::to_value(self) {
-            Ok(serde_json::Value::String(code)) => f.write_str(&code),
+        match to_value(self) {
+            Ok(Value::String(code)) => f.write_str(&code),
             _ => Err(fmt::Error),
         }
     }
@@ -329,7 +336,6 @@ fn not_found_code(domain: WatchDomain) -> ErrorCode {
 /// The failure of a watched collection of `domain` that does not exist.
 #[cfg_attr(
     not(any(
-        feature = "jmap",
         feature = "gmail",
         feature = "gcal",
         feature = "gpeople",
@@ -349,6 +355,33 @@ pub fn not_found(domain: WatchDomain, message: impl Into<String>) -> Error {
 )]
 pub fn not_found_from(domain: WatchDomain, err: Error) -> Error {
     with_code(err, |_| Some(not_found_code(domain)))
+}
+
+/// The failure of an io-pim binding as carillon reports it: its text, then
+/// each source, under carillon's code of the binding's.
+#[cfg(endpoint)]
+pub fn pim(err: PimError) -> Error {
+    let code = pim_code(err.code);
+    let mut chain = iter::once(err.text).chain(err.sources).rev();
+    let innermost = anyhow!(chain.next().unwrap_or_default());
+    let err = chain.fold(innermost, |err, text| err.context(text));
+    with_code(err, move |_| code)
+}
+
+/// Carillon's code of a binding's, `None` for those it prints as `null`:
+/// a lost connection, a refused credential or session, and a failure of
+/// the backend are no code a caller acts on.
+#[cfg(endpoint)]
+fn pim_code(code: PimErrorCode) -> Option<ErrorCode> {
+    match code {
+        PimErrorCode::PermissionDenied => Some(ErrorCode::PermissionDenied),
+        PimErrorCode::QuotaExceeded => Some(ErrorCode::QuotaExceeded),
+        PimErrorCode::RateLimited => Some(ErrorCode::RateLimited),
+        PimErrorCode::MailboxNotFound => Some(ErrorCode::MailboxNotFound),
+        PimErrorCode::CalendarNotFound => Some(ErrorCode::CalendarNotFound),
+        PimErrorCode::AddressbookNotFound => Some(ErrorCode::AddressbookNotFound),
+        _ => None,
+    }
 }
 
 /// The code of `err`: the one a coded error in its chain carries, else
@@ -466,7 +499,7 @@ mod tests {
 
     use io_pimdir::client::{PimdirError, PimdirNotCurrent};
 
-    use super::*;
+    use crate::error::*;
 
     /// Each store code is spelled as io-pimdir 1.0's `PimdirError::code`
     /// spells the failure it names, and is the code that failure reads as.
@@ -507,7 +540,7 @@ mod tests {
         ];
 
         for (err, ours) in store {
-            assert_eq!(serde_json::to_value(ours).unwrap(), err.code());
+            assert_eq!(to_value(ours).unwrap(), err.code());
             assert_eq!(Some(ours), ErrorCode::of_pimdir(&err), "{err}");
         }
     }
@@ -519,7 +552,7 @@ mod tests {
         assert_eq!(31, PIMDIR_CODES.len());
 
         for (pimdir, ours) in PIMDIR_CODES {
-            assert_eq!(serde_json::to_value(ours).unwrap(), *pimdir);
+            assert_eq!(to_value(ours).unwrap(), *pimdir);
         }
 
         let busy = ErrorCode::of_pimdir(&PimdirError::Busy);

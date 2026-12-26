@@ -35,15 +35,19 @@ use std::{
 #[cfg(firing)]
 use std::sync::{Mutex, PoisonError};
 
+#[cfg(any(feature = "imap", feature = "jmap"))]
+use anyhow::Error;
 use anyhow::{Result, bail};
 #[cfg(firing)]
 use ceichas::{timer::CeichasTimer, waker::CeichasWaker};
 use clap::Parser;
 #[cfg(feature = "imap")]
 use io_imap::watch::ImapMailboxWatchState;
+#[cfg(any(feature = "imap", feature = "jmap"))]
+use io_pim::watch::PimWatchOptions;
 #[cfg(birthday)]
 use jiff::{Timestamp, tz::TimeZone};
-#[cfg(any(firing, feature = "imap"))]
+#[cfg(any(firing, feature = "imap", feature = "jmap"))]
 use log::warn;
 use log::{debug, error, info};
 use pimalaya_cli::{printer::Printer, signal::Shutdown};
@@ -81,13 +85,14 @@ use crate::{
 };
 #[cfg(feature = "imap")]
 use crate::{
-    config::imap::{IdleWatchConfig, ImapWatchConfig},
-    imap::{self, Resolver},
+    config::imap::ImapWatchConfig,
+    imap::{self, ImapWatchReport, Resolver},
 };
 #[cfg(feature = "jmap")]
 use crate::{
-    config::jmap::{JmapWatchConfig, PushWatchConfig},
-    jmap,
+    config::jmap::JmapConfig,
+    event::WatchDomain,
+    jmap::{self, JmapWatchReport},
 };
 #[cfg(feature = "maildir")]
 use crate::{config::maildir::MaildirWatchConfig, maildir};
@@ -339,45 +344,42 @@ fn watch_session(
         if let Some(imap_config) = &config.imap {
             let collection = imap_config.collection();
             let mut resolver = Resolver::new(imap_config, collection.value, shutdown);
-            let mut on_event = |event: WatchEvent, summary: Option<ItemSummary>| {
+            let on_event = |event: WatchEvent, summary: Option<ItemSummary>| {
                 let hook = imap_config.hooks.get(&event);
 
                 // NOTE: an IMAP delta names a UID and nothing else, so
                 // what the hook wants is read on a second connection.
                 let summary = match hook {
-                    Some(_) => summary.or_else(|| resolve_added(account, &event, &mut resolver)),
+                    Some(_) => summary
+                        .or_else(|| resolve_added(account, &event, |id| resolver.summary(id))),
                     None => None,
                 };
                 events.react(hook, &event, imap_config.collection(), summary.as_ref());
             };
 
-            return match &imap_config.watch {
-                Some(ImapWatchConfig::Poll(poll)) => imap::watch_poll(
-                    imap_config,
-                    collection.value,
-                    poll.interval(),
-                    &mut resume.imap,
-                    shutdown,
-                    || events.opened("imap", WatchMethod::Poll, vec![collection]),
-                    &mut on_event,
+            let (method, poll) = match &imap_config.watch {
+                Some(ImapWatchConfig::Poll(poll)) => (
+                    WatchMethod::Poll,
+                    Some(imap::poll_interval(poll.interval())),
                 ),
-                watch => {
-                    let idle = match watch {
-                        Some(ImapWatchConfig::Idle(idle)) => idle.clone(),
-                        _ => IdleWatchConfig::default(),
-                    };
-
-                    imap::watch_idle(
-                        imap_config,
-                        collection.value,
-                        idle.timeout(),
-                        &mut resume.imap,
-                        shutdown,
-                        || events.opened("imap", WatchMethod::Idle, vec![collection]),
-                        &mut on_event,
-                    )
-                }
+                _ => (WatchMethod::Idle, None),
             };
+
+            let report = ImapWatchReport {
+                on_open: || events.opened("imap", method, vec![collection]),
+                on_lost: |err: Error| events.lost(&err),
+                on_event,
+            };
+
+            return imap::watch(
+                imap_config,
+                collection.value,
+                poll,
+                &mut resume.imap,
+                shutdown,
+                watch_options(),
+                report,
+            );
         }
 
         if backend == Backend::Imap {
@@ -393,40 +395,7 @@ fn watch_session(
     #[cfg(feature = "jmap")]
     if backend.allows_jmap() {
         if let Some(jmap_config) = &config.jmap {
-            let collections: Vec<_> = jmap_config
-                .collections()
-                .into_iter()
-                .map(|(_, collection)| collection)
-                .collect();
-            let resolve = jmap_config.hooks.on_message_add.is_some();
-
-            // NOTE: one JMAP account watches up to three domains, so the
-            // collection a hook templates against follows the event.
-            let mut on_event = |event: WatchEvent, summary: Option<ItemSummary>| {
-                if let Some(collection) = jmap_config.collection(event.domain()) {
-                    let hook = jmap_config.hooks.get(&event);
-                    events.react(hook, &event, collection, summary.as_ref());
-                }
-            };
-
-            return match &jmap_config.watch {
-                Some(JmapWatchConfig::Poll(poll)) => jmap::watch_poll(
-                    jmap_config,
-                    poll.interval(),
-                    resolve,
-                    shutdown,
-                    || events.opened("jmap", WatchMethod::Poll, collections),
-                    &mut on_event,
-                ),
-                watch => {
-                    let ping = match watch {
-                        Some(JmapWatchConfig::Push(push)) => push.ping.as_secs(),
-                        _ => PushWatchConfig::default().ping.as_secs(),
-                    };
-                    let on_open = || events.opened("jmap", WatchMethod::Push, collections);
-                    jmap::watch_push(jmap_config, ping, resolve, shutdown, on_open, &mut on_event)
-                }
-            };
+            return watch_jmap(account, jmap_config, shutdown, events);
         }
 
         if backend == Backend::Jmap {
@@ -898,19 +867,75 @@ fn dav_interval(watch: &Option<DavWatchConfig>) -> Option<Duration> {
     poll.interval()
 }
 
-/// Resolves an arrival, the caller having already found the hook that
-/// will consume one. Anything else costs nothing.
-#[cfg(feature = "imap")]
+/// Watches the domains a `jmap` block configures, on one session, until
+/// `shutdown` is set.
+///
+/// A change names an id and nothing else, so the envelope a mail hook
+/// wants is read on a second session.
+#[cfg(feature = "jmap")]
+fn watch_jmap(
+    account: &str,
+    config: &JmapConfig,
+    shutdown: &Arc<AtomicBool>,
+    events: &WatchEvents,
+) -> Result<()> {
+    let method = match jmap::poll_interval(config) {
+        Some(_) => WatchMethod::Poll,
+        None => WatchMethod::Push,
+    };
+
+    let mut resolver = jmap::Resolver::new(config, shutdown);
+    let on_event = |event: WatchEvent, summary: Option<ItemSummary>| {
+        let Some(collection) = config.collection(event.domain()) else {
+            return;
+        };
+        let hook = config.hooks.get(&event);
+        let summary = match hook {
+            Some(_) if event.domain() == WatchDomain::Message => {
+                summary.or_else(|| resolve_added(account, &event, |id| resolver.summary(id)))
+            }
+            _ => None,
+        };
+        events.react(hook, &event, collection, summary.as_ref());
+    };
+
+    let report = JmapWatchReport {
+        on_open: || {
+            let collections = config.collections().into_iter();
+            let collections = collections.map(|(_, collection)| collection);
+            events.opened("jmap", method, collections.collect());
+        },
+        on_lost: |err: Error| events.lost(&err),
+        on_event,
+    };
+
+    jmap::watch(config, shutdown, watch_options(), report)
+}
+
+/// The backoff of io-pim's watch: carillon's, the one every other
+/// backend's session loop takes.
+#[cfg(any(feature = "imap", feature = "jmap"))]
+fn watch_options() -> PimWatchOptions {
+    PimWatchOptions {
+        floor: INITIAL_BACKOFF,
+        ceiling: MAX_BACKOFF,
+        healthy: HEALTHY_THRESHOLD,
+    }
+}
+
+/// Resolves an arrival through `summary`, the caller having already found
+/// the hook that will consume one. Anything else costs nothing.
+#[cfg(any(feature = "imap", feature = "jmap"))]
 fn resolve_added(
     account: &str,
     event: &WatchEvent,
-    resolver: &mut Resolver<'_>,
+    summary: impl FnOnce(&str) -> Result<ItemSummary>,
 ) -> Option<ItemSummary> {
     let WatchEvent::ItemAdded { id, .. } = event else {
         return None;
     };
 
-    match resolver.summary(id) {
+    match summary(id) {
         Ok(summary) => Some(summary),
         Err(err) => {
             warn!("[{account}] cannot resolve item `{id}`: {err:#}");

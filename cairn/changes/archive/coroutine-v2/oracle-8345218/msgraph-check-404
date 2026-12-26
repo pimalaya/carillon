@@ -1,0 +1,2 @@
+{"accounts":[{"account":"a","backends":[{"backend":"msgraph","code":null,"error":"<error>","ok":false,"tls":{"cert":"<HOME>/ca.pem","clientCert":null,"crypto":null,"provider":null}}]}]}
+exit: Some(3)

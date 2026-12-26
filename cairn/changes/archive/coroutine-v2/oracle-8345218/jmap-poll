@@ -1,0 +1,6 @@
+{"account":"a","backend":"jmap","collections":[{"name":"mailbox","value":"INBOX"}],"event":"session-opened","method":"poll"}
+{"account":"a","change":{"domain":"message","id":"e2","kind":"item-added"},"collection":{"name":"mailbox","value":"INBOX"},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)
+hooks:
+added e2 Hello Alice <alice@example.org>

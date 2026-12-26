@@ -5,11 +5,14 @@
 //! poll.
 
 use anyhow::{Result, bail};
-use pimalaya_config::secret::Secret;
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    secret::Secret,
+};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use url::Url;
 
-use crate::config::{PollWatchConfig, parse_url, proxy::ProxyConfig, tls::TlsConfig};
+use crate::config::{PollWatchConfig, parse_url};
 
 // NOTE: CalDAV and CardDAV are WebDAV, so the transport half is one
 // shape; what differs is the domain the collection holds, which is what
@@ -62,7 +65,7 @@ pub enum DavAuthConfig {
     None,
     /// HTTP Basic (RFC 7617), what most DAV servers ask for.
     Basic {
-        #[serde(deserialize_with = "pimalaya_config::toml::shell_expanded_string")]
+        #[serde(deserialize_with = "pimalaya_config::shell::expanded")]
         username: String,
         password: Secret,
     },

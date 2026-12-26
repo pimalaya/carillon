@@ -3,7 +3,7 @@ name = "carillon"
 description = "CLI to watch PIM collection changes"
 version = "1.0.0"
 authors = ["Clément DOUIN (soywod) <pimalaya.org@posteo.net>"]
-rust-version = "1.89"
+rust-version = "1.92"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 categories = ["command-line-utilities", "email"]
@@ -13,21 +13,21 @@ repository = "https://github.com/pimalaya/carillon"
 
 [features]
 default = ["rustls-ring", "imap", "jmap", "maildir", "caldav", "carddav", "msgraph", "gmail", "gcal", "gpeople", "pimdir", "notify", "vendored"]
-native-tls = ["pimalaya-stream/native-tls", "io-http?/native-tls", "io-imap?/native-tls", "io-jmap?/native-tls", "io-webdav?/native-tls", "io-msgraph?/native-tls", "io-gmail?/native-tls", "io-gcal?/native-tls", "io-gpeople?/native-tls"]
-rustls-aws = ["pimalaya-stream/rustls-aws", "io-http?/rustls-aws", "io-imap?/rustls-aws", "io-jmap?/rustls-aws", "io-webdav?/rustls-aws", "io-msgraph?/rustls-aws", "io-gmail?/rustls-aws", "io-gcal?/rustls-aws", "io-gpeople?/rustls-aws"]
-rustls-ring = ["pimalaya-stream/rustls-ring", "io-http?/rustls-ring", "io-imap?/rustls-ring", "io-jmap?/rustls-ring", "io-webdav?/rustls-ring", "io-msgraph?/rustls-ring", "io-gmail?/rustls-ring", "io-gcal?/rustls-ring", "io-gpeople?/rustls-ring"]
-imap = ["dep:io-imap", "dep:mime-rs", "io-imap/std", "io-imap/scram"]
-jmap = ["dep:base64", "dep:io-jmap", "io-jmap/std"]
-maildir = ["dep:io-maildir", "io-maildir/client", "io-maildir/parser"]
-caldav = ["dep:ceichas", "dep:ical-rs", "dep:io-http", "dep:io-webdav", "dep:jiff", "io-http/std", "io-webdav/std"]
-carddav = ["dep:ceichas", "dep:io-http", "dep:io-webdav", "dep:jiff", "dep:vcard-rs", "io-http/std", "io-webdav/std"]
-msgraph = ["dep:io-msgraph", "io-msgraph/std"]
-gmail = ["dep:io-gmail", "dep:mime-rs", "io-gmail/std"]
-gcal = ["dep:io-gcal", "io-gcal/std"]
-gpeople = ["dep:io-gpeople", "io-gpeople/std"]
-notify = ["pimalaya-config/notify"]
+native-tls = ["io-net-std?/native-tls"]
+rustls-aws = ["io-net-std?/rustls-aws"]
+rustls-ring = ["io-net-std?/rustls-ring"]
+imap = ["dep:io-imap", "dep:io-net", "dep:io-net-std", "dep:io-random-std", "dep:mime-rs", "io-imap/client", "io-imap/pim", "io-imap/scram", "io-imap/url", "pimalaya-config/net-std"]
+jmap = ["dep:io-http", "dep:io-jmap", "dep:io-net", "dep:io-net-std", "io-http/client", "io-jmap/client", "io-jmap/pim", "pimalaya-config/net-std"]
+maildir = ["dep:io-maildir", "io-maildir/client", "io-maildir/pim", "io-maildir/std"]
+caldav = ["dep:ceichas", "dep:ical-rs", "dep:io-http", "dep:io-net", "dep:io-net-std", "dep:io-webdav", "dep:jiff", "io-http/client", "io-webdav/client", "io-webdav/pim", "pimalaya-config/net-std"]
+carddav = ["dep:ceichas", "dep:io-http", "dep:io-net", "dep:io-net-std", "dep:io-webdav", "dep:jiff", "dep:vcard-rs", "io-http/client", "io-webdav/client", "io-webdav/pim", "pimalaya-config/net-std"]
+msgraph = ["dep:io-http", "dep:io-msgraph", "dep:io-net", "dep:io-net-std", "io-http/client", "io-msgraph/client", "io-msgraph/pim", "pimalaya-config/net-std"]
+gmail = ["dep:io-gmail", "dep:io-http", "dep:io-net", "dep:io-net-std", "dep:mime-rs", "io-gmail/client", "io-gmail/pim", "io-http/client", "pimalaya-config/net-std"]
+gcal = ["dep:io-gcal", "dep:io-http", "dep:io-net", "dep:io-net-std", "io-gcal/client", "io-gcal/pim", "io-http/client", "pimalaya-config/net-std"]
+gpeople = ["dep:io-gpeople", "dep:io-http", "dep:io-net", "dep:io-net-std", "io-gpeople/client", "io-gpeople/pim", "io-http/client", "pimalaya-config/net-std"]
+notify = ["dep:io-notify-dbus", "dep:io-notify-rust"]
 pimdir = ["dep:ceichas", "dep:ical-rs", "dep:io-pimdir", "dep:jiff", "dep:vcard-rs", "io-pimdir/client"]
-vendored = ["pimalaya-stream/vendored", "io-http?/vendored", "io-pimdir?/vendored", "pimalaya-config/vendored"]
+vendored = ["io-net-std?/vendored", "io-notify-dbus?/vendored", "io-pimdir?/vendored"]
 
 [profile.release]
 lto = "fat"
@@ -36,7 +36,14 @@ strip = "symbols"
 panic = "abort"
 
 [dev-dependencies]
-io-oauth = { version = "0.8", default-features = false, features = ["jwt-bearer", "rustls-ring"] }
+base64 = "0.23"
+io-gcal = { version = "0.6.0", default-features = false, features = ["client"] }
+io-gmail = { version = "0.10", default-features = false, features = ["client"] }
+io-gpeople = { version = "0.9.1", default-features = false, features = ["client"] }
+io-jmap = { version = "0.11.1", default-features = false, features = ["client"] }
+io-msgraph = { version = "0.11.1", default-features = false, features = ["client"] }
+io-net-std = { version = "0.1", default-features = false }
+io-oauth = { version = "0.8", default-features = false, features = ["client", "jwt-bearer", "std"] }
 rusqlite = { version = "0.43", default-features = false }
 tempfile = "3"
 toml = "1"
@@ -46,7 +53,6 @@ pimalaya-cli = { version = "0.8.1", default-features = false, features = ["build
 
 [dependencies]
 anyhow = "1"
-base64 = { version = "0.23", optional = true }
 ceichas = { version = "0.1", optional = true }
 clap = { version = "4.4", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
 io-http = { version = "0.9", default-features = false, optional = true }
@@ -54,20 +60,32 @@ io-gcal = { version = "0.6.0", default-features = false, optional = true }
 io-gmail = { version = "0.10", default-features = false, optional = true }
 io-gpeople = { version = "0.9.1", default-features = false, optional = true }
 ical-rs = { version = "0.7.3", default-features = false, features = ["parser", "tzdb"], optional = true }
+io-env = { version = "0.1", default-features = false }
+io-env-std = { version = "0.1", default-features = false }
+io-free = { version = "0.1", default-features = false }
+io-fs = { version = "0.1", default-features = false }
+io-fs-std = { version = "0.1", default-features = false }
 idna_adapter = { version = "=1.0.0", default-features = false }
 io-imap = { version = "0.12", default-features = false, optional = true }
 io-jmap = { version = "0.11.1", default-features = false, optional = true }
 io-maildir = { version = "0.5", default-features = false, optional = true }
 io-msgraph = { version = "0.11.1", default-features = false, optional = true }
+io-net = { version = "0.1", default-features = false, optional = true }
+io-net-std = { version = "0.1", default-features = false, optional = true }
+io-notify = { version = "0.1", default-features = false }
+io-pim = { version = "0.1", default-features = false }
 io-pimdir = { version = "1.0.0", default-features = false, optional = true }
+io-process-std = { version = "0.1", default-features = false }
+io-random-std = { version = "0.1", default-features = false, optional = true }
 io-sasl = { version = "0.3", default-features = false, features = ["scram"] }
+io-time = { version = "0.1", default-features = false }
+io-time-std = { version = "0.1", default-features = false }
 io-webdav = { version = "0.14.0", default-features = false, optional = true }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"], optional = true }
 log = "0.4"
 mime-rs = { version = "0.2.1", default-features = false, features = ["base64", "encoding", "parser"], optional = true }
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["signal", "terminal"] }
-pimalaya-config = { version = "0.6.0", default-features = false, features = ["toml", "secret"] }
-pimalaya-stream = { version = "0.4.1", default-features = false, features = ["std"] }
+pimalaya-config = { version = "0.6", default-features = false, features = ["net", "toml"] }
 schemars = "1"
 secrecy = { version = "0.10", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
@@ -76,5 +94,44 @@ simd-cpu = { version = "0.1", default-features = false, features = ["std"] }
 url = { version = "2.2", features = ["serde"] }
 vcard-rs = { version = "0.6.1", default-features = false, features = ["parser"], optional = true }
 
+[target.'cfg(not(any(target_os = "macos", target_os = "windows")))'.dependencies]
+io-notify-dbus = { version = "0.1", default-features = false, optional = true }
+
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+io-notify-rust = { version = "0.1", default-features = false, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[patch.crates-io]
+io-env = { git = "https://github.com/pimalaya/io-env", branch = "master" }
+io-env-std = { git = "https://github.com/pimalaya/io-env-std", branch = "master" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
+io-fs = { git = "https://github.com/pimalaya/io-fs", branch = "master" }
+io-fs-std = { git = "https://github.com/pimalaya/io-fs-std", branch = "master" }
+io-gcal = { git = "https://github.com/pimalaya/io-gcal", branch = "master" }
+io-gmail = { git = "https://github.com/pimalaya/io-gmail", branch = "master" }
+io-gpeople = { git = "https://github.com/pimalaya/io-gpeople", branch = "master" }
+io-http = { git = "https://github.com/pimalaya/io-http", branch = "master" }
+io-imap = { git = "https://github.com/pimalaya/io-imap", branch = "master" }
+io-jmap = { git = "https://github.com/pimalaya/io-jmap", branch = "master" }
+io-maildir = { git = "https://github.com/pimalaya/io-maildir", branch = "master" }
+io-msgraph = { git = "https://github.com/pimalaya/io-msgraph", branch = "master" }
+io-net = { git = "https://github.com/pimalaya/io-net", branch = "master" }
+io-net-std = { git = "https://github.com/pimalaya/io-net-std", branch = "master" }
+io-notify = { git = "https://github.com/pimalaya/io-notify", branch = "master" }
+io-notify-dbus = { git = "https://github.com/pimalaya/io-notify-dbus", branch = "master" }
+io-notify-rust = { git = "https://github.com/pimalaya/io-notify-rust", branch = "master" }
+io-oauth = { git = "https://github.com/pimalaya/io-oauth", branch = "master" }
+io-pim = { git = "https://github.com/pimalaya/io-pim", branch = "master" }
+io-pimdir = { git = "https://github.com/pimalaya/io-pimdir", branch = "master" }
+io-process = { git = "https://github.com/pimalaya/io-process", branch = "master" }
+io-process-std = { git = "https://github.com/pimalaya/io-process-std", branch = "master" }
+io-random = { git = "https://github.com/pimalaya/io-random", branch = "master" }
+io-random-std = { git = "https://github.com/pimalaya/io-random-std", branch = "master" }
+io-sasl = { git = "https://github.com/pimalaya/io-sasl", branch = "master" }
+io-socks = { git = "https://github.com/pimalaya/io-socks", branch = "master" }
+io-time = { git = "https://github.com/pimalaya/io-time", branch = "master" }
+io-time-std = { git = "https://github.com/pimalaya/io-time-std", branch = "master" }
+io-webdav = { git = "https://github.com/pimalaya/io-webdav", branch = "master" }
+pimalaya-config = { git = "https://github.com/pimalaya/config", branch = "master" }

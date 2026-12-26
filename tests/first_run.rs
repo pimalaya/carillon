@@ -13,7 +13,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-use serde_json::Value;
+use serde_json::{Value, from_slice};
 use tempfile::TempDir;
 
 /// Runs the binary with `args` in `home`, which holds no configuration of
@@ -93,7 +93,7 @@ fn a_bare_invocation_without_a_configuration_names_the_path_and_the_sample() {
     let output = run(home.path(), &["--json"]);
 
     assert_eq!(output.status.code(), Some(2));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
     assert_eq!(json["code"], "usage-invalid", "{json}");
     assert_eq!(json["error"], "A command is required, see --help", "{json}");
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
@@ -136,7 +136,7 @@ fn a_json_caller_gets_the_missing_configuration_as_the_failure_object() {
     let output = run(home.path(), &args);
 
     assert_eq!(output.status.code(), Some(1));
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
     let error = json["error"].as_str().unwrap();
     assert!(error.contains(&path.display().to_string()), "{error}");
     assert!(error.contains("config.sample.toml"), "{error}");

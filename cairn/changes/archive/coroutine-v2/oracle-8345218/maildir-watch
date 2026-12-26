@@ -1,0 +1,8 @@
+{"account":"a","backend":"maildir","collections":[{"name":"mailbox","value":"."}],"event":"session-opened","method":"poll"}
+{"account":"a","change":{"domain":"message","id":"1700000000.1.oracle","kind":"item-added"},"collection":{"name":"mailbox","value":"."},"event":"changed"}
+{"account":"a","change":{"domain":"message","flag":"Seen","id":"1700000000.1.oracle","kind":"flag-added"},"collection":{"name":"mailbox","value":"."},"event":"changed"}
+{"account":"a","change":{"domain":"message","id":"1700000000.1.oracle","kind":"item-removed"},"collection":{"name":"mailbox","value":"."},"event":"changed"}
+{"stoppedBy":"signal"}
+exit: Some(0)
+hooks:
+added 1700000000.1.oracle

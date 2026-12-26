@@ -15,8 +15,10 @@ use std::{
     fs,
     process::{Command, Output, Stdio},
 };
+#[cfg(all(unix, feature = "maildir"))]
+use std::{thread, time::Duration};
 
-use serde_json::Value;
+use serde_json::{Value, from_slice, from_str, json};
 use tempfile::TempDir;
 
 /// Runs the binary with `--json`, the configuration `toml` and `args`.
@@ -51,7 +53,7 @@ fn a_check_reaching_it_fails_its_row_naming_the_feature() {
     let stdout = text(&output.stdout);
 
     assert_eq!(output.status.code(), Some(3), "{stdout}");
-    let json: Value = serde_json::from_str(&stdout).unwrap();
+    let json: Value = from_str(&stdout).unwrap();
     let row = &json["accounts"][0]["backends"][0];
     let error = row["error"].as_str().unwrap();
     assert_eq!(row["backend"], "imap", "{json}");
@@ -84,7 +86,7 @@ fn a_dav_check_names_the_feature_of_its_block() {
 
         let toml = format!("[accounts.a]\ndefault = true\n{block}");
         let output = run(&toml, &["account", "check"]);
-        let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let json: Value = from_slice(&output.stdout).unwrap();
         let row = &json["accounts"][0]["backends"][0];
         let error = row["error"].as_str().unwrap();
 
@@ -100,18 +102,18 @@ fn a_dav_check_names_the_feature_of_its_block() {
 #[test]
 fn a_listing_names_it_not_built() {
     let output = run(IMAP, &["account", "list"]);
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
     let row = &json["accounts"][0];
 
     assert_eq!(output.status.code(), Some(0), "{json}");
-    assert_eq!(row["backends"], serde_json::json!([]), "{json}");
-    assert_eq!(row["notBuilt"], serde_json::json!(["imap"]), "{json}");
+    assert_eq!(row["backends"], json!([]), "{json}");
+    assert_eq!(row["notBuilt"], json!(["imap"]), "{json}");
 }
 
 #[test]
 fn a_backend_pinned_away_from_it_leaves_it_unread() {
     let output = run(IMAP, &["--backend", "jmap", "account", "check"]);
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
 
     assert_eq!(output.status.code(), Some(1), "{json}");
     assert_eq!(json["code"], "capability-missing", "{json}");
@@ -124,11 +126,32 @@ fn a_misspelt_backend_is_still_refused() {
         "[accounts.a]\ndefault = true\nimapp.mailbox = \"INBOX\"\n",
         &["account", "check"],
     );
-    let json: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let json: Value = from_slice(&output.stdout).unwrap();
     let error = json.to_string();
 
     assert_eq!(output.status.code(), Some(1), "{json}");
     assert!(error.contains("unknown field `imapp`"), "{error}");
+}
+
+/// The account's `tls` and `proxy` tables are read by every build, one
+/// with no network backend included, a malformed one refused as a network
+/// build refuses it.
+#[test]
+fn a_malformed_tls_or_proxy_table_is_still_refused() {
+    let tables = [
+        ("tls.client.cert = \"/me.pem\"\n", "missing field `key`"),
+        ("tls.rustls.cypto = \"ring\"\n", "unknown field `cypto`"),
+        ("proxy.user = \"alice\"\n", "unknown field `user`"),
+    ];
+
+    for (table, expected) in tables {
+        let output = run(&format!("{IMAP}{table}"), &["account", "list"]);
+        let json: Value = from_slice(&output.stdout).unwrap();
+        let error = json.to_string();
+
+        assert_eq!(output.status.code(), Some(1), "{json}");
+        assert!(error.contains(expected), "{error}");
+    }
 }
 
 /// A watch over every account loses the one whose backend is left out
@@ -170,11 +193,11 @@ fn a_watch_over_every_account_loses_that_account_alone() {
     let mut events: Vec<Value> = Vec::new();
     while events.len() < 2 {
         let line = lines.next().unwrap().unwrap();
-        events.push(serde_json::from_str(&line).unwrap());
+        events.push(from_str(&line).unwrap());
     }
 
     // NOTE: past the first backoff, which would have retried it.
-    std::thread::sleep(std::time::Duration::from_secs(3));
+    thread::sleep(Duration::from_secs(3));
 
     let pid = child.id().to_string();
     let killed = Command::new("kill").args(["-INT", &pid]).status().unwrap();
@@ -189,7 +212,7 @@ fn a_watch_over_every_account_loses_that_account_alone() {
     assert_eq!(opened.expect("an opened session")["account"], "b");
 
     let rest: Vec<String> = lines.map(Result::unwrap).collect();
-    let result: Value = serde_json::from_str(rest.last().unwrap()).unwrap();
+    let result: Value = from_str(rest.last().unwrap()).unwrap();
     assert_eq!(result["stoppedBy"], "signal", "{rest:?}");
     assert!(
         !rest.iter().any(|line| line.contains("session-lost")),
@@ -207,10 +230,10 @@ fn a_watch_with_nothing_left_fails_backend_not_built() {
 
     assert_eq!(output.status.code(), Some(1), "{stdout}");
     assert_eq!(lines.len(), 2, "{stdout}");
-    let lost: Value = serde_json::from_str(lines[0]).unwrap();
+    let lost: Value = from_str(lines[0]).unwrap();
     assert_eq!(lost["event"], "session-lost", "{lost}");
     assert_eq!(lost["code"], "backend-not-built", "{lost}");
-    let failure: Value = serde_json::from_str(lines[1]).unwrap();
+    let failure: Value = from_str(lines[1]).unwrap();
     assert_eq!(failure["code"], "backend-not-built", "{failure}");
     assert!(
         failure["error"]

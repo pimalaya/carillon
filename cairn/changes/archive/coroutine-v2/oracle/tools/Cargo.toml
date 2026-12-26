@@ -1,0 +1,13 @@
+[package]
+name = "carillon-oracle-tools"
+description = "Loopback responder of the coroutine-v2 oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }

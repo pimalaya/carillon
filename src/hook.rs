@@ -22,6 +22,7 @@ pub mod command;
 use std::collections::BTreeMap;
 
 use anyhow::{Error, Result, bail};
+use io_free::run::Run;
 #[cfg(birthday)]
 use jiff::civil::Date;
 #[cfg(alarm)]
@@ -29,21 +30,20 @@ use jiff::{Timestamp, tz::TimeZone};
 use log::{trace, warn};
 use pimalaya_config::{
     command::{CommandConfig, Timeout},
-    notify::NotificationTemplate,
+    notify::{Notification, NotificationTemplate},
 };
 use schemars::JsonSchema;
 use serde::Serialize;
 
-#[cfg(all(alarm, feature = "notify"))]
-use crate::alarm::AlarmAction;
 #[cfg(alarm)]
-use crate::alarm::AlarmFiring;
-#[cfg(birthday)]
-use crate::{birthday::BirthdayFiring, config::BirthdayHook};
+use crate::alarm::{AlarmAction, AlarmFiring};
 use crate::{
+    app,
     config::{FlagHook, Hook, ItemHook},
     event::{ItemSummary, WatchEvent},
 };
+#[cfg(birthday)]
+use crate::{birthday::BirthdayFiring, config::BirthdayHook};
 
 /// The one variable every backend means the same way.
 const ID_VAR: &str = "id";
@@ -82,7 +82,7 @@ const ALARM_VARS: &[&str] = &[
 const BIRTHDAY_VARS: &[&str] = &["uid", "name", "kind", "date", "age", "late"];
 /// The sound an `AUDIO` alarm asks the notification for, from the
 /// freedesktop sound naming specification.
-#[cfg(all(alarm, feature = "notify"))]
+#[cfg(alarm)]
 const ALARM_SOUND: &str = "alarm-clock-elapsed";
 
 /// Which of its two reactions a hook failed to run.
@@ -439,17 +439,12 @@ pub fn run_alarm(
         firing.at.map(|at| rfc3339(at, &zone)).unwrap_or_default(),
     );
 
-    #[cfg(feature = "notify")]
-    let sound = (firing.action == AlarmAction::Audio).then_some(ALARM_SOUND);
-    #[cfg(not(feature = "notify"))]
-    let sound = None;
-
     fire_with(
         hook.notify.as_ref(),
         hook.command.as_ref(),
         hook.timeout,
         &vars,
-        sound,
+        alarm_sound(firing),
     )
 }
 
@@ -499,6 +494,13 @@ pub fn rfc3339(instant: i64, zone: &TimeZone) -> String {
     }
 }
 
+/// The sound the notification of `firing` asks for: the freedesktop alarm
+/// sound for an `AUDIO` alarm, none otherwise.
+#[cfg(alarm)]
+fn alarm_sound(firing: &AlarmFiring) -> Option<&'static str> {
+    (firing.action == AlarmAction::Audio).then_some(ALARM_SOUND)
+}
+
 /// Shows the notification a hook can carry and hands back its command.
 fn fire(
     notify: Option<&NotificationTemplate>,
@@ -539,28 +541,33 @@ fn fire_with(
     HookFired { failures, command }
 }
 
-/// Expands the template and shows the desktop notification.
+/// Expands the template and sends the desktop notification, asking for
+/// `sound` when one is given, through the notify module of an app of its
+/// own.
 fn fire_notification(
     template: &NotificationTemplate,
     vars: &BTreeMap<&'static str, String>,
     sound: Option<&'static str>,
 ) -> Result<()> {
-    #[cfg_attr(not(feature = "notify"), allow(unused_mut))]
-    let mut notification = template.render(|name| vars.get(name).cloned())?;
+    let notification = notification(template, vars, sound)?;
 
-    #[cfg(feature = "notify")]
-    if let Some(sound) = sound {
-        notification.sound_name(sound);
-    }
-
-    #[cfg(not(feature = "notify"))]
-    let _ = sound;
-
-    if let Err(err) = notification.show() {
+    if let Err(err) = app::boot().run(|io| notification.send(io)) {
         bail!("Cannot show notification: {err}");
     }
 
     Ok(())
+}
+
+/// The notification `template` expands to with `vars`, asking for `sound`
+/// when one is given.
+fn notification(
+    template: &NotificationTemplate,
+    vars: &BTreeMap<&'static str, String>,
+    sound: Option<&'static str>,
+) -> Result<Notification> {
+    let mut notification = template.render(|name| vars.get(name).cloned())?;
+    notification.sound_name = sound.map(String::from);
+    Ok(notification)
 }
 
 /// Whether `flag` matches one of the filter's names, with or without an
@@ -575,7 +582,13 @@ fn matches_filter(hook: &FlagHook, flag: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use crate::hook::*;
+    #[cfg(all(any(alarm, birthday), unix))]
+    use std::{fs, thread, time::Duration};
+
+    #[cfg(all(any(alarm, birthday), unix))]
+    use tempfile::tempdir;
+
+    use crate::{event::WatchDomain, hook::*};
 
     fn notified(body: &str) -> NotificationTemplate {
         NotificationTemplate::new("something happened", body).expect("build the template")
@@ -592,7 +605,7 @@ mod tests {
             timeout: None,
         };
         let event = WatchEvent::ItemAdded {
-            domain: crate::event::WatchDomain::Message,
+            domain: WatchDomain::Message,
             id: String::from("1"),
         };
         let collection = HookCollection {
@@ -751,6 +764,40 @@ mod tests {
         assert_eq!("2026-11-05T08:45:00+01:00", rfc3339(instant, &zone));
     }
 
+    /// The notification of an `AUDIO` alarm asks for the freedesktop alarm
+    /// sound, that of a `DISPLAY` one for none.
+    #[cfg(alarm)]
+    #[test]
+    fn an_audio_alarm_notification_asks_for_the_alarm_sound() {
+        use crate::alarm::AlarmKind;
+
+        let firing = |action| AlarmFiring {
+            id: String::from("/cal/work/standup.ics"),
+            etag: None,
+            uid: String::from("standup"),
+            kind: AlarmKind::Event,
+            summary: None,
+            alarm: 0,
+            alarm_uid: None,
+            over: None,
+            occurrence: None,
+            repeat: 0,
+            action,
+            trigger: 0,
+            at: None,
+        };
+        let template = notified("$uid");
+        let vars = BTreeMap::from([("uid", String::from("standup"))]);
+
+        let audio = alarm_sound(&firing(AlarmAction::Audio));
+        let audio = notification(&template, &vars, audio).unwrap();
+        assert_eq!(Some("alarm-clock-elapsed"), audio.sound_name.as_deref());
+
+        let display = alarm_sound(&firing(AlarmAction::Display));
+        let display = notification(&template, &vars, display).unwrap();
+        assert_eq!(None, display.sound_name);
+    }
+
     #[cfg(alarm)]
     #[test]
     fn an_alarm_hook_templates_against_its_firing() {
@@ -777,7 +824,7 @@ mod tests {
     fn an_alarm_command_reads_the_firing_in_its_environment() {
         use crate::alarm::{AlarmAction, AlarmKind};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let out = dir.path().join("fired");
         let line = format!("printf '%s %s' \"$uid\" \"$trigger\" > '{}'", out.display());
         let hook = ItemHook {
@@ -818,10 +865,10 @@ mod tests {
             if out.exists() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
 
-        let fired = std::fs::read_to_string(&out).expect("the command ran");
+        let fired = fs::read_to_string(&out).expect("the command ran");
         let (uid, at) = fired.split_once(' ').expect("two words");
         assert_eq!("standup", uid);
         assert_eq!(trigger, at.parse::<Timestamp>().unwrap().as_second());
@@ -857,7 +904,7 @@ mod tests {
 
         use crate::birthday::BirthdayKind;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let out = dir.path().join("fired");
         let line = format!(
             "printf '%s|%s|%s|%s|%s|%s|%s' \"$name\" \"$kind\" \"$date\" \"$age\" \"$late\" \"$uid\" \"$addressbook\" > '{}'",
@@ -896,13 +943,13 @@ mod tests {
         commands.submit(String::from("birthday"), job, |err| panic!("{err:#}"));
 
         for _ in 0..50 {
-            if out.exists() && !std::fs::read_to_string(&out).unwrap().is_empty() {
+            if out.exists() && !fs::read_to_string(&out).unwrap().is_empty() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            thread::sleep(Duration::from_millis(100));
         }
 
-        let fired = std::fs::read_to_string(&out).expect("the command ran");
+        let fired = fs::read_to_string(&out).expect("the command ran");
         assert_eq!("Jane Doe|birthday|1990-11-27|36|1|jane|default", fired);
     }
 }

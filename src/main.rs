@@ -30,20 +30,32 @@
 //! watch carries the runtime: it selects the accounts, spawns one thread
 //! each, and each thread opens the session its backend calls for,
 //! forwards what it reports to the hooks, and reopens it after a capped
-//! backoff, resolving the credential again on every attempt. What a lost
-//! IMAP or Gmail session knew is handed to the next one, which reports
-//! what moved meanwhile. stream holds what it prints: one event per thing
-//! a session observed, then one result once a signal stopped it.
+//! backoff, resolving the credential again on every attempt; the IMAP and
+//! JMAP watches are io-pim's, which reopens its own session on the same
+//! backoff. What a lost IMAP, JMAP or Gmail session knew is handed to the
+//! next one, which reports what moved meanwhile. endpoint holds what the
+//! network backends share, each opening its sessions through an io-pim
+//! endpoint: an app paired with the session it keeps. stream holds
+//! what it prints: one event per thing a session observed, then one
+//! result once a signal stopped it.
+//!
+//! app declares the catalogue every coroutine runs on (io-free's `app!`):
+//! each connection builds an `App` from a view of its backend, its net
+//! module reading in slices that see a shutdown, and the configuration
+//! loader, the secret commands and the notifications run on one of their
+//! own.
 //!
 //! The backends: imap, jmap, maildir, caldav, carddav, msgraph, gmail,
 //! gcal, gpeople and pimdir, each behind the cargo feature named as its
 //! configuration block, learning about changes its own way and reporting
 //! them in the one vocabulary event defines. How a change is learned is
-//! the protocol crate's; what to do about it is here. poll holds the sleep
+//! the protocol crate's; what to do about it is here. IMAP and JMAP run
+//! io-pim's watch, which owns their reconnection, endpoint holding the
+//! endpoint that resolves their secret at each opening and the retry of
+//! their envelope resolvers. poll holds the sleep
 //! every polled backend and the reconnect backoff wait on, which a
 //! shutdown ends at once, and the retry of a failed round on a fresh
-//! connection, read the read every coroutine pump makes over a
-//! socket, and picture what a REST change feed (a Graph delta link, a
+//! connection, and picture what a REST change feed (a Graph delta link, a
 //! Google sync token) is reconciled against.
 //!
 //! The dav module serves the two configured DAV backends, CalDAV and
@@ -77,6 +89,7 @@
 mod account;
 #[cfg(alarm)]
 mod alarm;
+mod app;
 mod backend;
 #[cfg(birthday)]
 mod birthday;
@@ -84,6 +97,8 @@ mod cli;
 mod config;
 #[cfg(dav)]
 mod dav;
+#[cfg(endpoint)]
+mod endpoint;
 mod error;
 mod event;
 #[cfg(firing)]
@@ -95,6 +110,8 @@ mod gmail;
 #[cfg(feature = "gpeople")]
 mod gpeople;
 mod hook;
+#[cfg(all(test, feature = "gmail"))]
+mod http_script;
 #[cfg(feature = "imap")]
 mod imap;
 #[cfg(feature = "jmap")]
@@ -109,14 +126,13 @@ mod picture;
 #[cfg(feature = "pimdir")]
 mod pimdir;
 mod poll;
-#[cfg(any(feature = "imap", feature = "jmap", dav))]
-mod read;
-#[cfg(all(test, api))]
-mod scripted;
 mod stream;
 mod watch;
 
-use std::{path::PathBuf, process};
+use std::{
+    path::{Path, PathBuf},
+    process,
+};
 
 use anyhow::Result;
 use clap::CommandFactory;
@@ -169,7 +185,8 @@ fn main() {
         && is_wanted(&printer)
     {
         let sample = shipped_sample("carillon");
-        let welcome = cli::welcome(&missing.path, config_paths, sample.as_deref());
+        let path = Path::new(&missing.path);
+        let welcome = cli::welcome(path, config_paths, sample.as_deref());
         eprint!("{welcome}");
         process::exit(EXIT_FAILURE);
     }

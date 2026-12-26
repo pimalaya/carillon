@@ -540,6 +540,7 @@ fn body(blobs: &PimdirBlobs, item: &PimdirItem) -> Moved {
 #[cfg(test)]
 mod tests {
     use std::{
+        fs,
         path::Path,
         sync::{
             Arc,
@@ -561,12 +562,13 @@ mod tests {
         civil::{Date, Time},
         tz::TimeZone,
     };
-    use tempfile::TempDir;
+    use tempfile::{TempDir, tempdir};
 
     use crate::{
+        alarm::AlarmFiring,
         birthday::BirthdayRule,
         config::pimdir::PimdirConfig,
-        firing::{self, FiringBook, FiringShared},
+        firing::{self, Firing, FiringBook, FiringShared},
         pimdir::*,
         poll,
     };
@@ -584,6 +586,14 @@ mod tests {
             .as_second()
     }
 
+    /// The alarm `firing` is, `None` for a date.
+    fn alarm(firing: &Firing) -> Option<&AlarmFiring> {
+        match firing {
+            Firing::Alarm(firing) => Some(firing),
+            Firing::Birthday(_) => None,
+        }
+    }
+
     /// An event of `uid` starting at `start` (UTC, `HHMMSS`) with one
     /// `-PT15M` display alarm.
     fn event(uid: &str, start: &str) -> String {
@@ -594,14 +604,14 @@ mod tests {
 
     /// A scratch store holding a calendar and a mail collection.
     fn scratch() -> TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         create(dir.path());
         dir
     }
 
     /// Creates a store at `root` holding a calendar and a mail collection.
     fn create(root: &Path) {
-        std::fs::create_dir_all(root).unwrap();
+        fs::create_dir_all(root).unwrap();
         let store = PimdirStore::open(root).unwrap();
         store.ensure_collection(CAL, "text/calendar").unwrap();
         store.ensure_collection(BOOK, "text/vcard").unwrap();
@@ -775,7 +785,7 @@ mod tests {
 
     #[test]
     fn a_store_its_owner_has_not_created_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let err = probe(&config(dir.path(), CAL)).expect_err("no store");
 
         assert!(
@@ -787,7 +797,7 @@ mod tests {
 
     #[test]
     fn a_watch_of_a_store_not_created_is_never_reported_open() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let timer = CeichasTimer::new(Default::default()).unwrap();
         let alarms = FiringShared::new(timer.waker(), FiringBook::new());
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -908,7 +918,7 @@ mod tests {
 
         let item = reader.get_item(CAL, seq(dir.path(), "standup")).unwrap();
         let hash = item.unwrap().object.unwrap();
-        std::fs::remove_file(reader.blobs().path(&hash).unwrap()).unwrap();
+        fs::remove_file(reader.blobs().path(&hash).unwrap()).unwrap();
 
         let mail = reader.list_items("mail", None, 1).unwrap()[0].seq;
         let mut producer = PimdirProducer::open(dir.path(), "test").unwrap();
@@ -952,7 +962,7 @@ mod tests {
     fn a_store_synced_anew_under_the_watch_is_read() {
         use crate::config::{PollWatchConfig, pimdir::PimdirWatchConfig};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let root = dir.path().join("store");
         let now = Timestamp::now().as_second();
         let (old, new) = (now + 3600, now + 7200);
@@ -992,8 +1002,8 @@ mod tests {
             let anew = dir.path().join("anew");
             create(&anew);
             add(&anew, CAL, &event_alarming_at("standup", new));
-            std::fs::rename(&root, dir.path().join("aside")).unwrap();
-            std::fs::rename(&anew, &root).unwrap();
+            fs::rename(&root, dir.path().join("aside")).unwrap();
+            fs::rename(&anew, &root).unwrap();
 
             let mut seen = false;
 
@@ -1039,7 +1049,7 @@ mod tests {
             });
 
             firing::run(&alarms, timer, &shutdown, |firing| {
-                let firing = firing.alarm().unwrap();
+                let firing = alarm(firing).unwrap();
                 fired.push((firing.uid.clone(), firing.trigger));
                 poll::stop(&shutdown);
                 alarms.update(|_| ());
@@ -1058,7 +1068,7 @@ mod tests {
     fn a_firing_never_fires_again_once_its_store_is_synced_anew() {
         use crate::config::{PollWatchConfig, pimdir::PimdirWatchConfig};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let root = dir.path().join("store");
         let trigger = Timestamp::now().as_second() + 2;
         let body = event_alarming_at("standup", trigger);
@@ -1087,7 +1097,7 @@ mod tests {
             });
 
             firing::run(&alarms, timer, &shutdown, |firing| {
-                let firing = firing.alarm().unwrap();
+                let firing = alarm(firing).unwrap();
                 fired.push((firing.uid.clone(), firing.trigger));
 
                 if fired.len() == 1 {
@@ -1095,8 +1105,8 @@ mod tests {
                     create(&anew);
                     add(&anew, CAL, &event_alarming_at("other", trigger + 3600));
                     add(&anew, CAL, &body);
-                    std::fs::rename(&root, dir.path().join("aside")).unwrap();
-                    std::fs::rename(&anew, &root).unwrap();
+                    fs::rename(&root, dir.path().join("aside")).unwrap();
+                    fs::rename(&anew, &root).unwrap();
                 }
             });
 

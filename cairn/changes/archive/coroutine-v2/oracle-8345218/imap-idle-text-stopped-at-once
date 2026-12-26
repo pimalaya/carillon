@@ -1,0 +1,3 @@
+[a] watching mailbox `INBOX` over imap, idling
+Watch stopped by a signal
+exit: Some(0)
