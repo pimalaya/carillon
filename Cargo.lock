@@ -798,7 +798,7 @@ dependencies = [
 [[package]]
 name = "ical-rs"
 version = "0.7.3"
-source = "git+https://github.com/pimalaya/ical?branch=master#71f1d619d8cdbbf60dce21a4c0fecfe7d082add0"
+source = "git+https://github.com/pimalaya/ical?branch=master#bf3b89ad5d0e56772aacb75f304a7a9c4b590b79"
 dependencies = [
  "jiff",
  "jiff-tzdb",
@@ -906,7 +906,7 @@ dependencies = [
 [[package]]
 name = "io-gcal"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/io-gcal?branch=master#09bf7313afe33323c61c0cfb4d3e1f7817808e44"
+source = "git+https://github.com/pimalaya/io-gcal?branch=master#49c0fd6010993363f22fd894ff36fc256221043e"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -998,7 +998,7 @@ dependencies = [
 [[package]]
 name = "io-jmap"
 version = "0.11.1"
-source = "git+https://github.com/pimalaya/io-jmap?branch=master#7e92390910ea5f386f48f6b2342563e10756ec6e"
+source = "git+https://github.com/pimalaya/io-jmap?branch=master#4fa4f4e23ec3608a25d03d1488a703b221e8cdc8"
 dependencies = [
  "base64-codec",
  "blake3",
@@ -1019,7 +1019,7 @@ dependencies = [
 [[package]]
 name = "io-maildir"
 version = "0.5.0"
-source = "git+https://github.com/pimalaya/io-maildir?branch=master#da410f30f5742d1ea76eb4443ccf105385837c7f"
+source = "git+https://github.com/pimalaya/io-maildir?branch=master#de0ee3606fa61630e5925734454c52277e017b6f"
 dependencies = [
  "io-env",
  "io-free",
@@ -1148,7 +1148,7 @@ dependencies = [
 [[package]]
 name = "io-pimdir"
 version = "1.0.0"
-source = "git+https://github.com/pimalaya/io-pimdir?branch=master#a2340967e823d3ca7caf1b2c0a22814f646afffa"
+source = "git+https://github.com/pimalaya/io-pimdir?branch=master#335cc1a69a3fb73528c62a9b7eaf7f9326f34c8c"
 dependencies = [
  "blake3",
  "chrono",
