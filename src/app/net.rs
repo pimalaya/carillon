@@ -369,14 +369,10 @@ enum AppNetHost {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+    #[cfg(target_os = "linux")]
+    use std::{io::ErrorKind, net::TcpStream, os::fd::AsRawFd, time::Instant};
     #[cfg(unix)]
-    use std::{
-        io::ErrorKind,
-        net::{TcpListener, TcpStream},
-        os::fd::AsRawFd,
-        sync::atomic::AtomicUsize,
-        time::Instant,
-    };
+    use std::{net::TcpListener, sync::atomic::AtomicUsize};
 
     use anyhow::anyhow;
     #[cfg(unix)]
@@ -511,7 +507,10 @@ mod tests {
     /// A listening port whose accept queue is full, so the kernel drops a
     /// new connection's SYN and its connect never completes, beside the
     /// streams holding the queue.
-    #[cfg(unix)]
+    ///
+    /// On Linux alone: macOS takes a backlog of 0 for its largest one, a
+    /// queue these few streams do not fill.
+    #[cfg(target_os = "linux")]
     fn full() -> (u16, TcpListener, Vec<TcpStream>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         // SAFETY: the listener's own open descriptor, its backlog changed.
@@ -534,7 +533,7 @@ mod tests {
     }
 
     /// A connect the server never completes fails at the deadline.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_connect_never_completed_fails_at_the_deadline() {
         let (port, _listener, _queued) = full();
